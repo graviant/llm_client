@@ -1,0 +1,34 @@
+default: pplx-glm
+
+presets:
+  code:     {temperature: 0.2, top_p: 0.9}
+  analysis: {temperature: 0.3, top_p: 0.95}
+
+profiles:
+  pplx-glm:
+    provider: openai_compat
+    model: "perplexity/glm-5.3-flash"   # проверить имя по /models
+    base_url: "https://api.perplexity.ai/orchestrator/v1"
+    api_key_env: PERPLEXITY_API_KEY
+    context_window: 250000
+    usable_context: 120000
+    max_output: 64000
+    tokenizer_safety: 1.35
+    reasoning_field: reasoning_content
+    timeout: 300
+    preset: analysis
+    capabilities: {stream: true, reasoning: true}
+
+  local-100b-int4:
+    provider: openai_compat
+    model: "имя-модели"                 # ollama list / имя в llama.cpp
+    base_url: "http://localhost:11434/v1"
+    api_key_env: null
+    context_window: 32768
+    usable_context: 24000
+    max_output: 8192
+    tokenizer_safety: 1.25
+    timeout: 900
+    preset: code
+    sampling: {top_k: 40, min_p: 0.05, repeat_penalty: 1.1}
+    capabilities: {stream: true}

@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.egg-info/
+
+# ── результаты работы скрипта ──
+answer*.md
+session*.json
+*.tmp
+
+# ── PyCharm (для соло-проекта можно игнорировать) ──
+.idea/
+
+# ── материалы с приватным кодом (по желанию) ──
+input.txt
+Feedback.txt

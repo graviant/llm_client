@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-client"
+version = "0.2.0"
+requires-python = ">=3.10"
+dependencies = ["openai>=1.40", "pyyaml", "python-dotenv", "tiktoken", "typer>=0.12"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+llmc = "llm_client.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
