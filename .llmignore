@@ -1,0 +1,17 @@
+# Локальные материалы llm_client, исключённые из запросов к моделям.
+input.txt
+Feedback.txt
+private/
+*.local.json
+*.local.yaml
+*.local.yml
+*.log
+*.bak
+*.tmp
+logs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

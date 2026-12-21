@@ -1,4 +1,9 @@
 .env
+.env.*
+!.env.example
+.pytest_cache/
+build/
+dist/
 .venv/
 __pycache__/
 *.egg-info/

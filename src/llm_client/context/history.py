@@ -27,6 +27,7 @@ class Session:
     messages: list[dict] = field(default_factory=list)    # user/assistant + служебные поля
     created: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     replace_existing: bool = False  # перед сохранением сделать копию старого файла
+    project_root: Path | None = None
 
     # ── загрузка и сохранение ──────────────────────────────────────────
     @classmethod
@@ -34,21 +35,32 @@ class Session:
         return cls(path=path, replace_existing=replace_existing and path.exists())
 
     @classmethod
-    def load(cls, path: Path) -> "Session":
+    def load(cls, path: Path, *, log=print) -> "Session":
         if not path.exists():
             return cls(path=path)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            print("[warn] Сессия повреждена: начинаю новую. Старый файл сохранится как копия.")
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            log("[warn] Сессия повреждена: начинаю новую. Старый файл сохранится как копия.")
             return cls.new(path)
         if not isinstance(data, dict) or data.get("version") != SESSION_VERSION:
-            print("[warn] Сессия в старом формате: начинаю новую. Старый файл сохранится как копия.")
+            log("[warn] Сессия в старом формате: начинаю новую. Старый файл сохранится как копия.")
             return cls.new(path)
-        files = [Path(f["path"]) for f in data.get("files", [])]
-        hashes = {f["path"]: f.get("sha256", "") for f in data.get("files", [])}
-        return cls(path=path, files=files, hashes=hashes,
-                   messages=data.get("messages", []),
+        entries = data.get("files", [])
+        messages = data.get("messages", [])
+        root = data.get("project_root")
+        if (not isinstance(entries, list) or not isinstance(messages, list)
+                or (root is not None and not isinstance(root, str))
+                or any(not isinstance(f, dict) or not isinstance(f.get("path"), str)
+                       or not f["path"] for f in entries)
+                or any(not isinstance(m, dict) or not isinstance(m.get("content"), str)
+                       or "role" not in m for m in messages)):
+            log("[warn] Неверная структура сессии. Начинаю новую с резервной копией при сохранении.")
+            return cls.new(path)
+        files = [Path(f["path"]) for f in entries]
+        hashes = {f["path"]: f.get("sha256", "") for f in entries}
+        return cls(path=path, files=files, hashes=hashes, project_root=Path(root) if root else None,
+                   messages=messages,
                    created=data.get("created", ""))
 
     def save(self, stamp: str) -> Path | None:
@@ -62,6 +74,7 @@ class Session:
         data = {
             "version": SESSION_VERSION,
             "created": self.created,
+            "project_root": str(self.project_root) if self.project_root else None,
             "files": [{"path": str(p), "sha256": self.hashes.get(str(p), "")} for p in self.files],
             "messages": self.messages,
         }

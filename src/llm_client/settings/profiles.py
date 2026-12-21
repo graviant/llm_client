@@ -1,9 +1,11 @@
 """Профили моделей из config/models.yaml."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -19,6 +21,7 @@ class Capabilities:
     stream_usage: bool = False   # отдаёт usage в потоке (stream_options)
     json_schema: bool = False    # response_format с JSON-схемой
     reasoning: bool = False      # модель рассуждает (тратит max_output)
+    merge_user_messages: bool = False  # шаблон требует чередования user/assistant
 
 
 @dataclass(frozen=True)
@@ -51,11 +54,37 @@ class ModelProfile:
         return key
 
     def validate(self) -> None:
+        for key in ("context_window", "usable_context", "max_output", "timeout"):
+            value = getattr(self, key)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{self.name}: {key} должен быть положительным целым числом")
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValueError(f"{self.name}: не задана модель")
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError(f"{self.name}: не задан provider")
+        if self.api_key_env is not None and (not isinstance(self.api_key_env, str)
+                                             or not self.api_key_env.strip()):
+            raise ValueError(f"{self.name}: укажите имя переменной api_key_env или null")
+        if not isinstance(self.base_url, str):
+            raise ValueError(f"{self.name}: base_url должен быть строкой")
+        url = urlsplit(self.base_url)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            raise ValueError(f"{self.name}: нужен адрес HTTP(S) без учётных данных в base_url")
+        reserved = {"messages", "model", "stream", "stream_options", "max_tokens",
+                    "max_completion_tokens", "extra_body"}
+        for block in ("sampling", "extra"):
+            params = getattr(self, block)
+            if not isinstance(params, dict):
+                raise ValueError(f"{self.name}: {block} должен быть словарём")
+            conflicts = reserved.intersection(params)
+            if conflicts:
+                raise ValueError(f"{self.name}: служебные поля в {block}: {sorted(conflicts)}")
         if self.usable_context > self.context_window:
             raise ValueError(f"{self.name}: usable_context больше context_window")
-        if self.max_output <= 0 or self.prompt_budget <= 0:
+        if self.prompt_budget <= 0:
             raise ValueError(f"{self.name}: проверьте usable_context и max_output")
-        if self.tokenizer_safety < 1:
+        if (type(self.tokenizer_safety) not in (int, float)
+                or not math.isfinite(self.tokenizer_safety) or self.tokenizer_safety < 1):
             raise ValueError(f"{self.name}: tokenizer_safety должен быть не меньше 1")
 
 
@@ -63,7 +92,16 @@ _FIELDS = {f.name for f in fields(ModelProfile)}
 
 
 def _read(path: Path) -> dict:
-    return yaml.safe_load(path.read_text("utf-8-sig")) or {}
+    data = yaml.safe_load(path.read_text("utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        raise ValueError(f"{path}: ожидается словарь profiles")
+    for section in ("profiles", "presets"):
+        values = data.get(section, {})
+        if not isinstance(values, dict) or any(
+            not isinstance(k, str) or not isinstance(v, dict) for k, v in values.items()
+        ):
+            raise ValueError(f"{path}: неверная структура {section}")
+    return data
 
 
 def list_profiles(path: Path = MODELS_YAML) -> tuple[str | None, list[str]]:
@@ -71,8 +109,9 @@ def list_profiles(path: Path = MODELS_YAML) -> tuple[str | None, list[str]]:
     return data.get("default"), list(data.get("profiles", {}))
 
 
-def load_profile(name: str | None = None, path: Path = MODELS_YAML) -> ModelProfile:
-    load_dotenv(ROOT / ".env", override=False)
+def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
+                 env_file: Path | None = None) -> ModelProfile:
+    load_dotenv(env_file or ROOT / ".env", override=False)
     data = _read(path)
     profiles, presets = data.get("profiles", {}), data.get("presets", {})
     name = name or data.get("default")
@@ -84,11 +123,22 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML) -> ModelProf
     if preset is not None and preset not in presets:
         raise ValueError(f"{name}: неизвестный preset {preset}. Доступны: {list(presets)}")
     # параметры профиля перекрывают параметры пресета
-    sampling = {**presets.get(preset, {}), **(raw.pop("sampling", None) or {})}
-    caps = Capabilities(**(raw.pop("capabilities", None) or {}))
+    overrides = raw.pop("sampling", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{name}: sampling должен быть словарём")
+    sampling = {**presets.get(preset, {}), **overrides}
+    flags = raw.pop("capabilities", {})
+    allowed = {f.name for f in fields(Capabilities)}
+    if not isinstance(flags, dict) or set(flags) - allowed or any(type(v) is not bool for v in flags.values()):
+        raise ValueError(f"{name}: проверьте названия и логические значения capabilities")
+    caps = Capabilities(**flags)
     raw.setdefault("usable_context", raw.get("context_window"))
 
-    unknown = set(raw) - _FIELDS
+    required = {"model", "provider", "base_url", "api_key_env", "context_window", "max_output"}
+    missing = required - set(raw)
+    if missing:
+        raise ValueError(f"{name}: отсутствуют поля {sorted(missing)}")
+    unknown = set(raw) - (_FIELDS - {"name"})
     if unknown:  # ловит опечатки в YAML
         raise ValueError(f"{name}: неизвестные поля {sorted(unknown)}")
 
