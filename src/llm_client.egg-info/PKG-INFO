@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: llm-client
+Version: 0.4.0
+Requires-Python: >=3.10
+Requires-Dist: openai>=1.40
+Requires-Dist: pyyaml
+Requires-Dist: python-dotenv
+Requires-Dist: tiktoken
+Requires-Dist: typer>=0.12
+Requires-Dist: SQLAlchemy<3.0,>=2.0
+Requires-Dist: alembic<2.0,>=1.13
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"

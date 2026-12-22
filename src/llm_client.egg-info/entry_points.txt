@@ -1,0 +1,2 @@
+[console_scripts]
+llmc = llm_client.cli:app

@@ -8,10 +8,17 @@ from llm_client.settings.profiles import ModelProfile
 PROVIDERS = {"openai_compat": OpenAICompatProvider}
 
 
-def create_provider(profile: ModelProfile) -> Provider:
+def _provider_class(profile: ModelProfile):
     try:
-        cls = PROVIDERS[profile.provider]
+        return PROVIDERS[profile.provider]
     except KeyError:
         raise ValueError(f"{profile.name}: неизвестный provider {profile.provider}. "
                          f"Доступны: {list(PROVIDERS)}") from None
-    return cls(profile)
+
+
+def create_provider(profile: ModelProfile) -> Provider:
+    return _provider_class(profile)(profile)
+
+
+def generation_parameters(profile: ModelProfile, stream: bool, overrides: dict) -> dict:
+    return _provider_class(profile).generation_parameters(profile, stream, overrides)

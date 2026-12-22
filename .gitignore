@@ -11,6 +11,8 @@ __pycache__/
 # ── результаты работы скрипта ──
 answer*.md
 session*.json
+/data/
+*.sqlite*
 *.tmp
 
 # ── PyCharm (для соло-проекта можно игнорировать) ──

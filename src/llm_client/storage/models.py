@@ -1,0 +1,162 @@
+"""Отображение шести таблиц. Схему создают только миграции Alembic."""
+import uuid
+from datetime import datetime, timezone
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class UTCDateTime(sa.TypeDecorator):
+    """SQLite хранит UTC без смещения. На границе Python время всегда с поясом."""
+
+    impl = sa.DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.utcoffset() is None:
+            raise ValueError("Укажите часовой пояс")
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Record:
+    id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+
+
+json_type = sa.JSON().with_variant(JSONB(), "postgresql")
+
+
+class Project(Record, Base):
+    __tablename__ = "projects"
+
+    name: Mapped[str]
+    root_path: Mapped[str]
+    root_key: Mapped[str] = mapped_column(unique=True)
+    snapshot_enabled: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
+
+
+class ChatSession(Record, Base):
+    __tablename__ = "sessions"
+    __table_args__ = (
+        sa.Index("ix_sessions_project_updated", "project_id", "updated_at"),
+        sa.UniqueConstraint("project_id", "import_hash"),
+        sa.CheckConstraint("revision >= 0", name="ck_sessions_revision"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("projects.id"))
+    title: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    revision: Mapped[int] = mapped_column(default=0, server_default="0")
+    selected_files: Mapped[list] = mapped_column(json_type, default=list)
+    import_hash: Mapped[str | None] = mapped_column(sa.String(64))
+    import_metadata: Mapped[dict | None] = mapped_column(json_type, deferred=True)
+
+
+_active = sa.text("status IN ('PENDING', 'RUNNING')")
+
+
+class LLMRequest(Record, Base):
+    __tablename__ = "llm_requests"
+    __table_args__ = (
+        sa.UniqueConstraint("session_id", "id"),
+        sa.Index("ix_requests_session_created", "session_id", "created_at"),
+        sa.Index("ix_requests_model_created", "model_name", "created_at"),
+        sa.Index("ix_requests_status_created", "status", "created_at"),
+        sa.Index("uq_requests_active", "session_id", unique=True,
+                 sqlite_where=_active, postgresql_where=_active),
+        sa.CheckConstraint(
+            "status IN ('PENDING','RUNNING','COMPLETED','FAILED','CANCELLED','INTERRUPTED')",
+            name="ck_requests_status"),
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("sessions.id"))
+    status: Mapped[str]
+    profile_name: Mapped[str]
+    provider: Mapped[str]
+    model_name: Mapped[str]
+    parameters: Mapped[dict] = mapped_column(json_type)
+    plan_metadata: Mapped[dict] = mapped_column(json_type)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finish_reason: Mapped[str | None]
+    error_code: Mapped[str | None]
+    prompt_tokens: Mapped[int | None]
+    completion_tokens: Mapped[int | None]
+    reasoning_tokens: Mapped[int | None]
+    total_tokens: Mapped[int | None]
+    elapsed_ms: Mapped[int | None]
+    cost_usd_nano: Mapped[int | None] = mapped_column(sa.BigInteger)
+
+
+class Message(Record, Base):
+    __tablename__ = "messages"
+    __table_args__ = (
+        sa.UniqueConstraint("session_id", "sequence_number"),
+        sa.UniqueConstraint("request_id", "role"),
+        sa.ForeignKeyConstraint(["session_id", "request_id"], ["llm_requests.session_id", "llm_requests.id"]),
+        sa.Index("ix_messages_session_request", "session_id", "request_id"),
+        sa.CheckConstraint("sequence_number > 0", name="ck_messages_sequence"),
+        sa.CheckConstraint("role IN ('user','assistant')", name="ck_messages_role"),
+    )
+
+    session_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("sessions.id"))
+    request_id: Mapped[uuid.UUID | None]
+    sequence_number: Mapped[int]
+    role: Mapped[str]
+    content: Mapped[str] = mapped_column(sa.Text)
+
+
+class ContextBlob(Record, Base):
+    __tablename__ = "context_blobs"
+    __table_args__ = (
+        sa.UniqueConstraint("project_id", "sha256"),
+        sa.CheckConstraint("size_bytes = length(content)", name="ck_blobs_size"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("projects.id"))
+    sha256: Mapped[str] = mapped_column(sa.String(64))
+    size_bytes: Mapped[int]
+    content: Mapped[bytes] = mapped_column(sa.LargeBinary, deferred=True)
+
+
+class RequestContext(Record, Base):
+    __tablename__ = "request_contexts"
+    __table_args__ = (
+        sa.UniqueConstraint("request_id", "position"),
+        sa.CheckConstraint("position >= 0 AND estimated_tokens >= 0", name="ck_context_counts"),
+        sa.CheckConstraint(
+            "(char_count = 0 AND start_line IS NULL AND end_line IS NULL AND start_column IS NULL) OR "
+            "(char_count > 0 AND start_line IS NOT NULL AND end_line IS NOT NULL AND "
+            "start_column IS NOT NULL AND start_line >= 1 AND end_line >= start_line AND start_column >= 1)",
+            name="ck_context_range"),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("llm_requests.id"))
+    position: Mapped[int]
+    relative_path: Mapped[str]
+    sha256: Mapped[str] = mapped_column(sa.String(64), index=True)
+    encoding: Mapped[str]
+    start_line: Mapped[int | None]
+    end_line: Mapped[int | None]
+    start_column: Mapped[int | None]
+    char_count: Mapped[int]
+    estimated_tokens: Mapped[int]
+    blob_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("context_blobs.id"), index=True)

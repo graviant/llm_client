@@ -1,0 +1,144 @@
+"""Данные хранилища без привязки к ORM, SDK и формату файлов."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Literal
+from uuid import UUID
+
+
+class RequestStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    INTERRUPTED = "INTERRUPTED"
+
+
+@dataclass(frozen=True)
+class Project:
+    id: UUID
+    name: str
+    root_path: str
+    root_key: str
+    created_at: datetime
+    snapshot_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class SelectedFile:
+    relative_path: str
+    sha256: str | None = None
+    # Для внешнего файла нужен явно разрешённый корень.
+    root_path: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    id: UUID
+    project_id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    revision: int = 0
+    import_hash: str | None = None
+
+
+@dataclass(frozen=True)
+class Message:
+    id: UUID
+    sequence_number: int
+    role: Literal["user", "assistant"]
+    content: str = field(repr=False)
+    created_at: datetime
+    request_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class SessionState:
+    """Состояние открытого диалога, включая полную упорядоченную историю."""
+
+    info: SessionInfo
+    selected_files: tuple[SelectedFile, ...] = ()
+    messages: tuple[Message, ...] = ()
+
+
+@dataclass(frozen=True)
+class ContextFragment:
+    """Метаданные отправленного фрагмента. Для пустого файла координаты отсутствуют."""
+
+    position: int
+    relative_path: str
+    sha256: str
+    encoding: str
+    start_line: int | None
+    end_line: int | None
+    start_column: int | None
+    char_count: int
+    estimated_tokens: int
+    blob_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class PlanMetadata:
+    builder_version: str
+    instruction_sha256: str
+    message_ids: tuple[UUID, ...]
+    prompt_budget: int
+    tokenizer: str
+    tokenizer_safety: float
+    tokens_by_section: dict[str, int]
+    merge_user_messages: bool
+
+
+@dataclass(frozen=True)
+class PreparedRequest:
+    """Для регистрации передаются только очищенные параметры и метаданные плана."""
+
+    id: UUID
+    project_id: UUID
+    session_id: UUID
+    revision: int
+    profile_name: str
+    provider: str
+    model_name: str
+    parameters: dict[str, object] = field(repr=False)
+    plan_metadata: PlanMetadata
+    fragments: tuple[ContextFragment, ...] = ()
+
+
+@dataclass(frozen=True)
+class RequestStats:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    elapsed_ms: int | None = None
+    cost_usd_nano: int | None = None
+
+
+@dataclass(frozen=True)
+class StoredAnswer:
+    """Данные одного ответа для экспорта без загрузки всей истории."""
+
+    profile_name: str
+    model_name: str
+    content: str = field(repr=False)
+    finish_reason: str | None
+    stats: RequestStats
+    file_count: int
+
+
+@dataclass(frozen=True)
+class RequestState:
+    id: UUID
+    session_id: UUID
+    status: RequestStatus
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    finish_reason: str | None = None
+    error_code: str | None = None
+    stats: RequestStats = field(default_factory=RequestStats)

@@ -2,22 +2,31 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
-from .context.builder import build_messages
-from .context.history import Session, file_sha256
+from .catalog import (
+    Catalog, InputError, empty_session, load_selection, open_database, parse_id, save_selection,
+    selection_path,
+)
+from .context.history import Session
+from .execution import SessionExecution, StoredSession
 from .file_policy import FilePolicy
-from .project_loader import build_chunks, common_root, file_label, render_materials, scan_project
+from .json_import import ImportResult, import_json
+from .markdown import write_answer
+from .preparation import RequestData, prepare_request, request_stats
+from .project_loader import common_root, file_label, scan_project
 from .providers.base import ChatResult, Provider, Usage
 from .providers.registry import create_provider
 from .settings.profiles import ROOT, ModelProfile, load_profile
-
-
-class InputError(ValueError):
-    """Ошибки входных данных, для которых CLI показывает справку."""
+from .storage import UnitOfWork, UnitOfWorkFactory
+from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
+from .storage.entities import StoredAnswer
 
 
 @dataclass(frozen=True)
@@ -33,6 +42,9 @@ class TaskRequest:
     no_files: bool = False
     new_session: bool = False
     dry_run: bool = False
+    request_id: UUID | None = None
+    project_id: UUID | str | None = None
+    session_id: UUID | str | None = None
 
 
 @dataclass
@@ -45,6 +57,8 @@ class ContextPlan:
     estimated_tokens: int
     prompt_budget: int
     tokens_by_section: dict[str, int] = field(default_factory=dict)
+    project_id: UUID | None = None
+    session_id: UUID | None = None
 
 
 @dataclass
@@ -54,9 +68,12 @@ class TaskResult:
     finish_reason: str | None
     usage: Usage
     elapsed: float
-    output_path: Path
-    session_path: Path
+    output_path: Path | None
+    session_path: Path | None
     backup_path: Path | None
+    request_id: UUID | None = None
+    project_id: UUID | None = None
+    session_id: UUID | None = None
 
 
 class LLMClient:
@@ -68,20 +85,202 @@ class LLMClient:
         *,
         provider_factory: Callable[[ModelProfile], Provider] = create_provider,
         log: Callable[[str], None] | None = None,
+        uow_factory: UnitOfWorkFactory | None = None,
+        stored_session: StoredSession | None = None,
+        database: str | Path | None = None,
     ):
         self.base_dir = Path(base_dir).resolve()
         self._provider_factory = provider_factory
+        self._uow_factory = uow_factory
+        if database is not None and uow_factory is not None:
+            raise InputError("Передайте database или uow_factory")
+        self._use_database = database is not None
+        self._database = (Path(database).resolve() if database is not None
+                          else self.base_dir / "data" / "llm_client.sqlite3")
+        self._dispose = None
+        self._database_lock = Lock()
+        self._execution = None
+        if stored_session is not None:
+            if uow_factory is None and database is None:
+                raise InputError("Для диалога в БД требуется фабрика единиц работы")
+            self._execution = SessionExecution(self.unit_of_work, stored_session)
         self._log = log if log is not None else lambda message: None
 
-    def ask(self, task: str | None = None, **options) -> TaskResult | ContextPlan:
+    def __enter__(self) -> LLMClient:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._dispose is not None:
+            self._dispose()
+            self._dispose = self._uow_factory = None
+
+    def _catalog(self) -> Catalog:
+        with self._database_lock:
+            if self._uow_factory is None:
+                self._uow_factory, self._dispose = open_database(self._database)
+            return Catalog(self._uow_factory)
+
+    def register_project(self, root: str | Path, name: str | None = None) -> Project:
+        return self._catalog().register_project(Path(root), name)
+
+    def list_projects(self) -> list[Project]:
+        return self._catalog().list_projects()
+
+    def set_snapshots(self, project_id: UUID | str, enabled: bool) -> Project:
+        """Изменить только режим записи новых снимков в указанном проекте."""
+        pid = parse_id(project_id, "project_id")
+        if type(enabled) is not bool:
+            raise InputError("Для enabled укажите True или False")
+        if self._execution and self._execution.binding.project_id != pid:
+            raise InputError("Клиент привязан к другому проекту")
+        with self._catalog().factory() as work:
+            if not work.projects.set_snapshots(pid, enabled):
+                raise InputError("Проект не найден")
+            project = work.projects.get(pid)
+            work.commit()
+        return project
+
+    def _check_request_owner(self, work: UnitOfWork, rid: UUID, project_id: UUID | str | None) -> None:
+        pid = parse_id(project_id, "project_id") if project_id is not None else None
+        state = work.requests.get(rid)
+        info = work.sessions.get_info(state.session_id) if state else None
+        if (info is None or (pid is not None and info.project_id != pid)
+                or (self._execution and self._execution.binding != StoredSession(info.project_id, info.id))):
+            raise InputError("Запрос не найден в выбранном проекте или диалоге")
+
+    def read_snapshot(self, request_id: UUID | str, position: int, *,
+                      project_id: UUID | str) -> bytes | None:
+        """Вернуть исходные байты всего файла для фрагмента с позицией от нуля."""
+        rid = parse_id(request_id, "request_id")
+        pid = parse_id(project_id, "project_id")
+        if type(position) is not int or position < 0:
+            raise InputError("Позиция должна быть целым числом от нуля")
+        with self._catalog().factory() as work:
+            self._check_request_owner(work, rid, pid)
+            fragment = next((f for f in work.contexts.list_fragments(rid) if f.position == position), None)
+            if fragment is None:
+                raise InputError("Фрагмент не найден")
+            if fragment.blob_id is None:
+                return None
+            raw = work.contexts.read_blob(pid, fragment.blob_id)
+        if raw is None or sha256(raw).hexdigest() != fragment.sha256:
+            raise InputError("Снимок отсутствует или повреждён")
+        return raw
+
+    def export_answer(self, request_id: UUID | str, *, project_id: UUID | str | None = None,
+                      overwrite: bool = False) -> Path:
+        """Повторно создать Markdown по завершённому запросу из БД."""
+        rid = parse_id(request_id, "request_id")
+        if type(overwrite) is not bool:
+            raise InputError("Для overwrite укажите True или False")
+        with self._catalog().factory() as work:
+            self._check_request_owner(work, rid, project_id)
+            answer = work.requests.get_answer(rid)
+        if answer is None:
+            raise InputError("Нет сохранённого ответа для завершённого запроса")
+        return write_answer(self.base_dir / "outputs" / f"answer_{rid}.md", answer, overwrite=overwrite)
+
+    def create_session(self, project_id: UUID | str, title: str = "Новый диалог") -> SessionInfo:
+        return self._catalog().create_session(parse_id(project_id, "project_id"), title)
+
+    def list_sessions(self, project_id: UUID | str) -> list[SessionInfo]:
+        return self._catalog().list_sessions(parse_id(project_id, "project_id"))
+
+    def import_session(self, source: str | Path, *, project_id: UUID | str,
+                       timezone: str | None = None, title: str | None = None,
+                       as_new: bool = False, dry_run: bool = False) -> ImportResult:
+        """Перенести JSON формата 2 без смены активного диалога."""
+        return import_json(self._catalog().factory, Path(source), parse_id(project_id, "project_id"),
+                           timezone, title, as_new, dry_run)
+
+    def select_session(self, project_id: UUID | str, session_id: UUID | str) -> StoredSession:
+        """Явно запомнить активную пару для запусков с database."""
+        if not self._use_database or self._execution is not None:
+            raise InputError("Для сохранения выбора нужен клиент с database без фиксированной привязки")
+        binding = self._catalog().resolve(parse_id(project_id, "project_id"),
+                                          parse_id(session_id, "session_id"))
+        save_selection(selection_path(self.base_dir, self._database), binding)
+        return binding
+
+    def _resolve_execution(self, request: TaskRequest) -> SessionExecution | None:
+        pid = parse_id(request.project_id, "project_id") if request.project_id is not None else None
+        sid = parse_id(request.session_id, "session_id") if request.session_id is not None else None
+        if self._execution is not None:
+            if pid is not None or sid is not None or request.new_session:
+                raise InputError("Клиент привязан к существующему диалогу")
+            return self._execution
+        if not self._use_database and pid is None and sid is None:
+            return None
+        if request.new_session and sid is not None:
+            raise InputError("--new-session нельзя совмещать с --session-id")
+        catalog = self._catalog()
+        if pid is None and sid is None:
+            active = load_selection(selection_path(self.base_dir, self._database))
+            binding = catalog.resolve(active.project_id, active.session_id)
+            if not request.new_session:
+                return SessionExecution(catalog.factory, binding)
+            pid = binding.project_id
+        if request.new_session:
+            if pid is None:
+                raise InputError("Для нового диалога укажите --project-id")
+            state = empty_session(pid)
+            return SessionExecution(catalog.factory, StoredSession(pid, state.info.id), state)
+        return SessionExecution(catalog.factory, catalog.resolve(pid, sid))
+
+    def unit_of_work(self) -> UnitOfWork:
+        """Создать отдельную единицу работы."""
+        if self._uow_factory is None:
+            if self._use_database:
+                return self._catalog().factory()
+            raise RuntimeError("Фабрика единиц работы не настроена")
+        return self._uow_factory()
+
+    def confirm_stopped(self, request_id: UUID, status: RequestStatus, *,
+                        project_id: UUID | str | None = None,
+                        session_id: UUID | str | None = None) -> RequestState:
+        """Зафиксировать уже подтверждённую остановку. Провайдера этот вызов не прерывает."""
+        execution = self._resolve_execution(TaskRequest(project_id=project_id, session_id=session_id))
+        if execution is None:
+            raise InputError("Нет привязанного диалога в БД")
+        return execution.confirm_stopped(parse_id(request_id, "request_id"), status)
+
+    def ask(self, task: str | None = None, **options) -> TaskResult | ContextPlan | RequestState:
         """Краткая форма run(TaskRequest(...)). При dry_run=True возвращает план."""
         return self.run(TaskRequest(task=task, **options))
 
-    def run(self, request: TaskRequest) -> TaskResult | ContextPlan:
+    def run(self, request: TaskRequest) -> TaskResult | ContextPlan | RequestState:
         if request.no_files and (request.project is not None or request.files or request.add):
             raise InputError('--no-files нельзя совмещать с --project, --files и --add')
         if request.task is not None and request.task_file is not None:
             raise InputError('Укажите только task или task_file')
+        if request.request_id is not None and not isinstance(request.request_id, UUID):
+            raise InputError("request_id должен быть UUID")
+        execution = self._resolve_execution(request)
+        if execution is None and request.request_id is not None:
+            raise InputError("Для UUID запроса требуется привязанный диалог в БД")
+        request_id = None
+        snapshots = False
+        if execution is not None:
+            project, session, previous = execution.load(None if request.dry_run else request.request_id)
+            if previous is not None:
+                return previous
+            root = Path(project.root_path)
+            label = "новый" if request.new_session else str(session.info.id)
+            self._log(f"[session] проект {project.id} | диалог {label}")
+            if not root.is_absolute():
+                raise InputError("Для проекта требуется абсолютный путь")
+            old_files = {} if request.no_files else self._stored_files(session, root)
+            if not request.dry_run:
+                request_id = request.request_id or uuid4()
+                snapshots = project.snapshot_enabled
+        else:
+            path = self.base_dir / 'sessions' / 'session.json'
+            session = Session.new(path) if request.new_session else Session.load(path, log=self._log)
+            root = session.project_root
+            old_files = {p: session.hashes.get(str(p)) for p in session.files}
 
         profile = load_profile(request.model, self.base_dir / 'config' / 'models.yaml',
                                env_file=self.base_dir / '.env')
@@ -96,30 +295,52 @@ class LLMClient:
             if not task:
                 raise InputError('Текст задачи пуст')
 
-        policy.check_text(prompt, "системная инструкция")
-        policy.check_text(task, "задача")
-        path = self.base_dir / 'sessions' / 'session.json'
-        session = Session.new(path) if request.new_session else Session.load(path, log=self._log)
         if request.no_files:
-            files, hashes = session.files, {}
+            files = None
             self._log('[files] Файлы не читаются и не отправляются')
         else:
-            files, hashes = self._select_files(request, session, policy)
-        plan = self._build_plan(profile, prompt, task, session, [] if request.no_files else files, policy)
+            files, root = self._select_files(request, list(old_files), root, policy, execution is not None)
+        plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
+                                      old_files, request_id, snapshots)
+        if isinstance(session, SessionState):
+            plan.project_id = session.info.project_id
+            if not (request.new_session and request.dry_run):
+                plan.session_id = session.info.id
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
             return plan
 
-        response = self._provider_factory(profile).chat(plan.messages)
+        def send() -> ChatResult:
+            return self._provider_factory(profile).chat(plan.messages)
+
+        if isinstance(session, SessionState):
+            assert execution is not None
+            self._log(f'[request] UUID {request_id} | диалог {session.info.id}')
+            response = execution.execute(data, session, task, policy, send)
+            if isinstance(response, RequestState):
+                return response
+        else:
+            response = send()
         if not response.content.strip():
             raise RuntimeError(f'Пустой ответ модели: {response.finish_reason}. Сессия не изменена. '
                                'Если reason=length, увеличьте max_output в профиле.')
         if response.finish_reason == 'length':
             self._log('[warn] Ответ оборван по max_output. Увеличьте max_output в профиле.')
 
-        session.files = files
-        for sent in plan.files:
-            session.hashes[str(sent)] = hashes[str(sent)]
+        if isinstance(session, SessionState):
+            try:
+                output = self._export(plan, response, str(request_id))
+            except OSError:
+                output = None
+                self._log(f'[warn] Ответ {request_id} сохранён в БД. Экспорт Markdown не выполнен.')
+            return TaskResult(plan, response.content, response.finish_reason, response.usage,
+                              response.elapsed, output, None, None, request_id, plan.project_id, plan.session_id)
+
+        session.project_root = root
+        if files is not None:
+            session.files = files
+        for sent, selected in zip(plan.files, data.selected_files or (), strict=True):
+            session.hashes[str(sent)] = selected.sha256
         return self._save(session, plan, task, response)
 
     def _display(self, path: Path) -> str:
@@ -138,64 +359,80 @@ class LLMClient:
         self._log(f'[input] {self._display(path)}: {len(text)} символов')
         return text
 
-    def _select_files(self, request: TaskRequest, session: Session,
-                      policy: FilePolicy) -> tuple[list[Path], dict[str, str]]:
+    @staticmethod
+    def _stored_files(state: SessionState, root: Path) -> dict[Path, str | None]:
+        files = {}
+        for item in state.selected_files:
+            base = Path(item.root_path) if item.root_path else root
+            relative = Path(item.relative_path)
+            if (not base.is_absolute() or relative.anchor or ".." in relative.parts
+                    or item.relative_path.startswith("[внешний файл ")):
+                raise InputError("Недопустимый путь в наборе диалога")
+            files[base / relative] = item.sha256
+        return files
+
+    def _select_files(self, request: TaskRequest, previous: list[Path], root: Path | None,
+                      policy: FilePolicy, stored: bool) -> tuple[list[Path], Path | None]:
         if isinstance(request.files, (str, Path)) or isinstance(request.add, (str, Path)):
             raise InputError('Для files и add передайте список путей')
-        project = (policy.require(Path(request.project), directory=True)
+        def absolute(value: str | Path) -> Path:
+            return root / value if stored and root is not None else Path(value)
+
+        project = (policy.require(absolute(request.project), directory=True)
                    if request.project is not None else None)
         if project is not None or request.files:
             if project is not None and not project.is_dir():
                 raise InputError(f'Папка не найдена: {project}')
-            file_set = (scan_project(project, policy=policy, log=self._log) if project else []) + list(request.files)
-            session.project_root = project
+            if stored and project and not project.is_relative_to(root):
+                raise InputError("Папка --project находится вне выбранного проекта")
+            file_set = (scan_project(project, policy=policy, log=self._log) if project else [])
+            file_set.extend(absolute(p) for p in request.files)
+            if not stored:
+                root = project
             source = 'новый набор'
         else:
-            file_set = list(session.files)
+            file_set = list(previous)
             source = 'набор из сессии' if file_set else 'набор пуст'
-        file_set += request.add
+        file_set.extend(absolute(p) for p in request.add)
         file_set = list(dict.fromkeys(policy.require(Path(p)) for p in file_set))
 
         for path in file_set:
             if not path.is_file():
                 raise InputError(f'Файл из набора не найден: {path}. Задайте набор заново через --project или --files.')
 
-        if session.project_root is None:
-            session.project_root = (self.base_dir if all(p.is_relative_to(self.base_dir) for p in file_set)
-                                    else common_root(file_set))
+        if root is None:
+            root = self.base_dir if all(p.is_relative_to(self.base_dir) for p in file_set) else common_root(file_set)
 
-        hashes = {str(p): file_sha256(p) for p in file_set}
         self._log(f'[files] {source}: {len(file_set)}')
-        for index, path in enumerate(file_set, 1):
-            label = file_label(path, session.project_root, index)
-            status = session.file_status(path, hashes[str(path)])
-            self._log(f'[file] {label}' + (f'  ({status})' if status else ''))
-        return file_set, hashes
+        return file_set, root
 
     def _build_plan(self, profile: ModelProfile, system_prompt: str, task: str,
-                    session: Session, send: list[Path], policy: FilePolicy) -> ContextPlan:
-        chunks = build_chunks(send, project_root=session.project_root, policy=policy, log=self._log)
-        history = session.transport_history()
-        prepared = build_messages(
-            instruction=system_prompt, history=history,
-            materials=render_materials(chunks) if chunks else '', task=task,
-            budget=profile.prompt_budget, safety=profile.tokenizer_safety,
-            merge_user_messages=profile.capabilities.merge_user_messages,
-        )
-        for message in prepared.history:
-            policy.check_text(message["content"], "история диалога")
-        costs = prepared.tokens
+                    session: Session | SessionState, send: list[Path] | None, policy: FilePolicy,
+                    root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
+                    snapshots: bool) -> tuple[ContextPlan, RequestData]:
+        history = session.transport_history() if isinstance(session, Session) else session
+        data = prepare_request(profile=profile, instruction=system_prompt, task=task,
+                               history=history, files=send, root=root,
+                               request_id=request_id, snapshot_enabled=snapshots,
+                               policy=policy, log=self._log)
+        send = send or []
+        for index, (path, selected) in enumerate(zip(send, data.selected_files or (), strict=True), 1):
+            label = file_label(path, root, index)
+            old = old_files.get(path)
+            status = "новый" if old is None else ("изменён" if old != selected.sha256 else "")
+            self._log(f'[file] {label}' + (f'  ({status})' if status else ''))
+        costs = data.metadata.tokens_by_section
         total = sum(costs.values())
         url = urlsplit(profile.base_url)
         endpoint = url._replace(netloc=url.netloc.rsplit('@', 1)[-1], query='', fragment='').geturl()
-        self._log(f'[request] {endpoint} | {profile.model} | сообщений: {len(prepared.messages)} | '
+        self._log(f'[request] {endpoint} | {profile.model} | сообщений: {len(data.messages)} | '
                   f'файлов: {len(send)}')
-        self._log(f'[history] сообщений в запросе: {len(prepared.history)} из {len(history)}')
+        self._log(f'[history] сообщений в запросе: {data.history_count} из {len(session.messages)}')
         self._log(f'[budget] инструкция ≈{costs["system"]:,}, история ≈{costs["history"]:,}, '
                   f'материалы ≈{costs["materials"]:,}, задача ≈{costs["task"]:,}; '
                   f'итого ≈{total:,} / {profile.prompt_budget:,} токенов')
-        return ContextPlan(profile.name, profile.model, profile.base_url, prepared.messages,
-                           send, total, profile.prompt_budget, costs)
+        return ContextPlan(profile.name, profile.model, endpoint, data.messages,
+                           send, total, data.metadata.prompt_budget, costs), data
 
     def _save(self, session: Session, plan: ContextPlan, task: str, res: ChatResult) -> TaskResult:
         answer, reason = res.content, res.finish_reason
@@ -203,16 +440,16 @@ class LLMClient:
         labels = [file_label(p, session.project_root, i) for i, p in enumerate(plan.files, 1)]
         session.add_turn(task, labels, answer,
                          profile=plan.profile, model=plan.model,
-                         finish_reason=reason, usage=asdict(res.usage))
+                         finish_reason=reason, usage=res.usage.legacy_json())
         backup = session.save(stamp)
         if backup:
             self._log(f'[backup] {backup}')
 
-        out = self.base_dir / 'outputs' / f'answer_{stamp}.md'
-        out.parent.mkdir(exist_ok=True)
-        out.write_text(f'# Ответ {plan.profile}\n\nmodel: {plan.model}\n'
-                       f'finish_reason: {reason}\n'
-                       f'usage: {res.usage}\n'
-                       f'время: {res.elapsed:.1f} c\n'
-                       f'файлы: {len(plan.files)}\n\n---\n\n{answer}', encoding='utf-8')
+        out = self._export(plan, res, stamp)
         return TaskResult(plan, answer, reason, res.usage, res.elapsed, out, session.path, backup)
+
+    def _export(self, plan: ContextPlan, res: ChatResult, stamp: str) -> Path:
+        out = self.base_dir / 'outputs' / f'answer_{stamp}.md'
+        answer = StoredAnswer(plan.profile, plan.model, res.content, res.finish_reason,
+                              request_stats(res), len(plan.files))
+        return write_answer(out, answer, elapsed_seconds=res.elapsed if plan.session_id is None else None)

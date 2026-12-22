@@ -1,14 +1,141 @@
 """Точка входа: llmc <команда>."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
+from uuid import UUID
 
 import typer
+
+from llm_client import LLMClient
+from llm_client.run_cli import main as run_task
+from llm_client.storage.database import DEFAULT_DATABASE
 
 from llm_client.providers.registry import create_provider
 from llm_client.settings.profiles import list_profiles, load_profile
 
 app = typer.Typer(help="LLM-CLIENT", no_args_is_help=True)
+projects = typer.Typer(help="Проекты SQLite", no_args_is_help=True)
+sessions = typer.Typer(help="Диалоги SQLite", no_args_is_help=True)
+app.add_typer(projects, name="projects")
+app.add_typer(sessions, name="sessions")
+
+
+@app.command("run", add_help_option=False,
+             context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def run(ctx: typer.Context):
+    """Запустить задачу с теми же аргументами, что и src/main.py."""
+    try:
+        run_task(ctx.args, prog="llmc run")
+    except (ValueError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@projects.command("add")
+def add_project(root: Path, name: Optional[str] = None, database: Path = DEFAULT_DATABASE):
+    """Зарегистрировать корень или показать существующий UUID."""
+    try:
+        with LLMClient(database=database) as client:
+            project = client.register_project(root, name)
+            typer.echo(f"{project.id}  {project.name}  {project.root_path}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@projects.command("list")
+def list_projects(database: Path = DEFAULT_DATABASE):
+    """Показать зарегистрированные проекты."""
+    try:
+        with LLMClient(database=database) as client:
+            for project in client.list_projects():
+                typer.echo(f"{project.id}  {project.name}  {project.root_path}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@projects.command("snapshots")
+def snapshots(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
+              enabled: Optional[bool] = typer.Option(None, "--enable/--disable")):
+    """Показать режим или изменить хранение исходных байтов для будущих запросов."""
+    try:
+        with LLMClient(database=database) as client:
+            if enabled is None:
+                project = next((p for p in client.list_projects() if p.id == project_id), None)
+                if project is None:
+                    raise ValueError("Проект не найден")
+            else:
+                project = client.set_snapshots(project_id, enabled)
+            mode = "включены" if project.snapshot_enabled else "выключены"
+            typer.echo(f"{project.id}  Снимки {mode}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("export")
+def export_answer(request_id: UUID = typer.Option(...), project_id: Optional[UUID] = None,
+                  database: Path = DEFAULT_DATABASE,
+                  overwrite: bool = typer.Option(False, help="Заменить отличающийся Markdown")):
+    """Экспортировать завершённый ответ из SQLite без вызова модели."""
+    try:
+        with LLMClient(database=database) as client:
+            typer.echo(client.export_answer(request_id, project_id=project_id, overwrite=overwrite))
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@sessions.command("create")
+def create_session(project_id: UUID = typer.Option(...), title: str = "Новый диалог",
+                   database: Path = DEFAULT_DATABASE):
+    """Создать пустой диалог без обращения к модели."""
+    try:
+        with LLMClient(database=database) as client:
+            session = client.create_session(project_id, title)
+            typer.echo(f"{session.id}  {session.title}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@sessions.command("list")
+def list_sessions(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE):
+    """Показать диалоги проекта без текста сообщений."""
+    try:
+        with LLMClient(database=database) as client:
+            for session in client.list_sessions(project_id):
+                typer.echo(f"{session.id}  {session.updated_at.isoformat()}  {session.title}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@sessions.command("import")
+def import_session(source: Path, project_id: UUID = typer.Option(...),
+                   timezone: Optional[str] = typer.Option(None, help="UTC или смещение ±HH:MM для местных дат"),
+                   title: Optional[str] = None, database: Path = DEFAULT_DATABASE,
+                   as_new: bool = typer.Option(False, help="Создать отдельный диалог для изменённой копии"),
+                   dry_run: bool = typer.Option(False, help="Только проверить импорт")):
+    """Импортировать одну JSON-сессию формата 2 в проект SQLite."""
+    try:
+        with LLMClient(database=database) as client:
+            result = client.import_session(source, project_id=project_id, timezone=timezone,
+                                           title=title, as_new=as_new, dry_run=dry_run)
+            if result.session and not result.created:
+                typer.echo(f"Уже импортировано  {result.session.id}")
+                return
+            typer.echo(f"Создан диалог  {result.session.id}" if result.session else "Предпросмотр без записи")
+            typer.echo(f"Сообщений {result.messages}, файлов {result.files}, пропущено {result.skipped}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@sessions.command("use")
+def use_session(project_id: UUID = typer.Option(...), session_id: UUID = typer.Option(...),
+                database: Path = DEFAULT_DATABASE):
+    """Сохранить выбор для последующих запусков с --database."""
+    try:
+        with LLMClient(database=database) as client:
+            selected = client.select_session(project_id, session_id)
+            typer.echo(f"Проект {selected.project_id}  Диалог {selected.session_id}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
 
 
 @app.command()

@@ -1,9 +1,11 @@
 try:
     import tiktoken
-    _enc = tiktoken.get_encoding("cl100k_base")
+    TOKENIZER = "cl100k_base"
+    _enc = tiktoken.get_encoding(TOKENIZER)
     def _count(text: str) -> int:
         return len(_enc.encode_ordinary(text))  # маркеры токенизатора в коде являются текстом
 except ImportError:
+    TOKENIZER = "chars_div_4"
     def _count(text: str) -> int:
         return len(text) // 4
 

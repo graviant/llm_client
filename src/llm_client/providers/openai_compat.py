@@ -30,22 +30,27 @@ class OpenAICompatProvider:
              on_token: Callable[[str], None] | None = None,
              **overrides) -> ChatResult:
         stream = on_token is not None and self.profile.capabilities.stream
-        params = self._params(messages, stream, overrides)
+        params = self.generation_parameters(self.profile, stream, overrides)
+        params.update(model=self.profile.model, messages=messages)
         t0 = time.perf_counter()
         resp = with_retry(lambda: self.client.chat.completions.create(**params))
         result = self._collect(resp, on_token) if stream else self._single(resp)
         result.elapsed = time.perf_counter() - t0
         return result
 
-    def _params(self, messages, stream: bool, overrides: dict) -> dict:
-        p = self.profile
-        merged = {"model": p.model, "messages": messages,
-                  "max_tokens": p.max_output, **p.sampling, **overrides}
+    @staticmethod
+    def generation_parameters(p: ModelProfile, stream: bool, overrides: dict) -> dict:
+        """Общий расчёт настроек для SDK и подготовки метаданных без создания клиента."""
+        if {"messages", "model", "extra_body", "stream", "stream_options"} & overrides.keys():
+            raise ValueError("Нельзя переопределять служебные поля запроса")
+        merged = {"max_tokens": p.max_output, **p.sampling, **overrides}
+        if type(merged["max_tokens"]) is not int or merged["max_tokens"] <= 0:
+            raise ValueError("max_tokens должен быть положительным целым числом")
         params = {k: v for k, v in merged.items() if k in STANDARD}
         extra = {**p.extra, **{k: v for k, v in merged.items() if k not in STANDARD}}
         if extra:
             params["extra_body"] = extra
-        if stream:
+        if stream and p.capabilities.stream:
             params["stream"] = True
             if p.capabilities.stream_usage:
                 params["stream_options"] = {"include_usage": True}
@@ -55,14 +60,14 @@ class OpenAICompatProvider:
         choice = resp.choices[0]
         return ChatResult(content=choice.message.content or "",
                           finish_reason=choice.finish_reason,
-                          usage=Usage.from_api(resp.usage),
+                          usage=Usage.from_api(getattr(resp, "usage", None)),
                           reasoning=self._reasoning(choice.message))
 
     def _collect(self, stream, on_token) -> ChatResult:
         parts, thoughts, finish, usage = [], [], None, Usage()
         for chunk in stream:
-            if getattr(chunk, "usage", None):
-                usage = Usage.from_api(chunk.usage)
+            if getattr(chunk, "usage", None) is not None:
+                usage.update_from_api(chunk.usage)
             if not chunk.choices:
                 continue
             ch = chunk.choices[0]

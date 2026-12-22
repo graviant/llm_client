@@ -1,8 +1,10 @@
 """Чтение исходников и подготовка материалов с координатами строк."""
 import fnmatch
+import hashlib
 import os
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
 
@@ -11,7 +13,16 @@ from .file_policy import FilePolicy
 TEXT_EXTS = {".py", ".txt", ".md", ".bas", ".vba", ".sql", ".json", ".yaml", ".yml", ".xml", ".csv"}
 
 
-def read_text(path: Path, *, policy: FilePolicy | None = None) -> str:
+@dataclass(frozen=True)
+class Source:
+    path: Path
+    sha256: str
+    encoding: str
+    text: str = field(repr=False)
+    snapshot: bytes | None = field(default=None, repr=False)
+
+
+def read_source(path: Path, *, policy: FilePolicy | None = None, snapshot: bool = False) -> Source:
     policy = policy or FilePolicy()
     path = policy.require(path)
     raw = path.read_bytes()
@@ -19,10 +30,14 @@ def read_text(path: Path, *, policy: FilePolicy | None = None) -> str:
         try:
             text = raw.decode(enc)
             policy.check_text(text, path.name)
-            return text
+            return Source(path, hashlib.sha256(raw).hexdigest(), enc, text, raw if snapshot else None)
         except UnicodeDecodeError:
             continue
     raise ValueError(f"Не удалось прочитать {path}")
+
+
+def read_text(path: Path, *, policy: FilePolicy | None = None) -> str:
+    return read_source(path, policy=policy).text
 
 
 def scan_project(root: Path, patterns: list[str] | None = None, *,
@@ -119,18 +134,20 @@ def build_chunks(files: list[Path], max_chars_per_chunk: int = 60_000, *,
     policy = policy or FilePolicy()
     paths = [policy.require(p) for p in files]
     root = project_root.resolve() if project_root is not None else common_root(paths)
-    chunks: list[CodeChunk] = []
-    for index, path in enumerate(paths, 1):
-        name = file_label(path, root, index)
-        text = read_text(path, policy=policy)
-        spans = list(_spans(text, max_chars_per_chunk))
-        if len(spans) > 1:
-            log(f"[file] {name}: фрагментов {len(spans)}")
-        for part, (start, end, first, last, column) in enumerate(spans, 1):
-            chunks.append(CodeChunk(name=name, text=text[start:end], start_line=first,
-                                    end_line=last, start_column=column,
-                                    part=part, total_parts=len(spans)))
-    return chunks
+    return [chunk for index, path in enumerate(paths, 1)
+            for chunk in split_source(read_source(path, policy=policy), file_label(path, root, index),
+                                      max_chars_per_chunk, log=log)]
+
+
+def split_source(source: Source, name: str, limit: int = 60_000, *, log=print) -> Iterator[CodeChunk]:
+    if limit < 1:
+        raise ValueError("Лимит фрагмента должен быть положительным")
+    spans = list(_spans(source.text, limit))
+    if len(spans) > 1:
+        log(f"[file] {name}: фрагментов {len(spans)}")
+    for part, (start, end, first, last, column) in enumerate(spans, 1):
+        yield CodeChunk(name=name, text=source.text[start:end], start_line=first, end_line=last,
+                        start_column=column, part=part, total_parts=len(spans))
 
 
 def _heading(chunk: CodeChunk) -> str:

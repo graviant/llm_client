@@ -2,6 +2,7 @@
 input.txt
 Feedback.txt
 private/
+/data/
 *.local.json
 *.local.yaml
 *.local.yml

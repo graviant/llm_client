@@ -1,0 +1,40 @@
+"""Единый разбор аргументов задачи для src/main.py и llmc run."""
+import argparse
+from contextlib import nullcontext
+from pathlib import Path
+from uuid import UUID
+
+from llm_client import InputError, LLMClient, RequestState, TaskRequest, TaskResult
+
+
+def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog=None):
+    ap = argparse.ArgumentParser(description='LLM-CLIENT', prog=prog, allow_abbrev=False)
+    ap.add_argument('--database', type=Path, help='Файл SQLite с миграциями Alembic')
+    ap.add_argument('--project-id', type=UUID, help='UUID зарегистрированного проекта')
+    ap.add_argument('--session-id', type=UUID, help='UUID диалога SQLite')
+    ap.add_argument('--request-id', type=UUID, help='UUID операции для защиты от повторной отправки')
+    ap.add_argument('--model', help='Имя профиля из config/models.yaml')
+    ap.add_argument('--project', type=Path, help='Заменить набор файлов: все текстовые файлы папки')
+    ap.add_argument('--files', type=Path, nargs='+', default=(), help='Заменить набор файлов: указанные файлы')
+    ap.add_argument('--add', type=Path, nargs='+', default=(), help='Добавить файлы к текущему набору')
+    ap.add_argument('--no-files', action='store_true', help='Не отправлять файлы в этом запросе')
+    ap.add_argument('--task', type=Path, dest='task_file')
+    ap.add_argument('--new-session', action='store_true', help='Начать новый диалог с пустым набором')
+    ap.add_argument('--dry-run', action='store_true', help='Показать запрос без обращения к API')
+    args = ap.parse_args(argv)
+    database = vars(args).pop("database")
+    if client is not None and database is not None:
+        ap.error("При переданном клиенте путь к БД задаётся в LLMClient")
+    try:
+        context = nullcontext(client) if client is not None else LLMClient(log=print, database=database)
+        with context as runner:
+            result = runner.run(TaskRequest(**vars(args)))
+    except InputError as exc:
+        ap.error(str(exc))
+    if isinstance(result, TaskResult):
+        print(result.answer)
+        if result.output_path is not None:
+            print('Сохранено:', result.output_path)
+    elif isinstance(result, RequestState):
+        print(f"[request] {result.id} | {result.status.value} | диалог {result.session_id}")
+    return result

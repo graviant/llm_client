@@ -1,4 +1,6 @@
-# llm_client 0.3.0
+# llm_client 0.4.0
+
+В версии 0.4.0 доступны проекты и диалоги SQLite, импорт JSON, сохранение версий исходников и повторный экспорт Markdown. [Результаты приёмки](docs/ROADMAP.md).
 
 Python-клиент для анализа проектов с помощью LLM: внешние модели по API (Perplexity Orchestrator и другие OpenAI-совместимые) и локальные модели (Ollama, llama.cpp, vLLM, LM Studio).
 
@@ -9,13 +11,15 @@ Python-клиент для анализа проектов с помощью LLM
     python -m pip install -e ".[dev]"
     python -m pytest -q
     llmc profiles
-    python src/main.py --project src --new-session --dry-run
+    python src/main.py --project src/llm_client/storage --new-session --dry-run
 
-При обновлении с предыдущей версии повторите установку, чтобы обновить метаданные пакета и команду `llmc`. В этом выпуске конфигурация, промпты и задача читаются из дерева проекта. Сохраняйте его структуру при копировании. Первый запуск с настоящим счётчиком может потребовать доступа к сети для загрузки словаря tiktoken.
+При обновлении с предыдущей версии повторите установку, чтобы обновить метаданные пакета и команду `llmc`. При запуске из исходников конфигурация, промпты и задача читаются из дерева проекта. Сохраняйте его структуру при копировании. Первый запуск с настоящим счётчиком может потребовать доступа к сети для загрузки словаря tiktoken.
 
 [Назначение проекта](docs/PROJECT.md) · [Архитектура](docs/ARCHITECTURE.md) · [План разработки](docs/ROADMAP.md)
 
-Зависимости ставятся из `pyproject.toml`: openai, python-dotenv, pyyaml, tiktoken, typer.
+Зависимости из `pyproject.toml` включают openai, python-dotenv, pyyaml, tiktoken, typer, SQLAlchemy и Alembic.
+
+При обновлении с 0.3.0 обычный запуск без параметров БД и UUID проекта или диалога сохраняет JSON формата 2. Для [перехода на SQLite](docs/INTERFACES.md) отдельно выполните [миграции](docs/DATABASE.md) и при необходимости импортируйте историю. Актуальная ревизия Alembic — `0002`.
 
 Ключ API — в файле `.env` в корне проекта:
 
@@ -53,8 +57,8 @@ print(result.plan.model, result.usage, result.elapsed, result.output_path)
 ```
 
 - `client.ask(...)` — краткая форма `client.run(TaskRequest(...))`. Передавайте текст через `task` либо путь через `task_file`. Параметры `project`, `files`, `add`, `no_files` и `new_session` соответствуют аргументам CLI.
-- Каждый вызов заново читает файлы и профиль. Для отправки проверенного варианта повторите тот же вызов без `dry_run=True`. При успешном ответе с `new_session=True` прежняя сессия сохраняется в резервной копии.
-- `LLMClient(base_dir=...)` задаёт каталог клиента с `config/`, `prompts/`, `sessions/` и `outputs/`. Относительные пути, переданные явно, отсчитываются от рабочего каталога Python. Для вывода диагностики передайте `log=print`.
+- Каждый вызов заново читает файлы и профиль. Для отправки проверенного варианта повторите тот же вызов без `dry_run=True`. В режиме JSON при успешном ответе с `new_session=True` прежняя сессия сохраняется в резервной копии. В SQLite создаётся отдельный диалог.
+- `LLMClient(base_dir=...)` задаёт каталог клиента с `config/`, `prompts/`, `sessions/` и `outputs/`. В JSON относительные пути отсчитываются от рабочего каталога Python. В SQLite пути материалов отсчитываются от зарегистрированного корня проекта. Для вывода диагностики передайте `log=print`.
 
 ## Команды
 
@@ -69,6 +73,58 @@ print(result.plan.model, result.usage, result.elapsed, result.output_path)
 
 Без установки пакета: `$env:PYTHONPATH="src"; python -m llm_client.cli ping`
 
+### Проекты и сессии SQLite
+
+Пример для PowerShell в корне клиента с активированным виртуальным окружением. Первая команда разворачивает схему. Следующие команды регистрируют текущий каталог и создают диалог. Последняя показывает запрос без отправки модели.
+
+```powershell
+python -m alembic upgrade head
+$projectId = ((llmc projects add . --name "llm_client") -split ' ')[0]
+$sessionId = ((llmc sessions create --project-id $projectId --title "Разбор кода") -split ' ')[0]
+llmc run --project-id $projectId --session-id $sessionId --project src/llm_client/storage --dry-run
+```
+
+Для просмотра существующих UUID используйте `llmc projects list` и `llmc sessions list --project-id $projectId`. Если БД находится в другом месте, добавьте `--database ПУТЬ` к каждой команде `llmc` и передайте путь [при запуске Alembic](docs/DATABASE.md).
+
+Чтобы проверить перенос существующего диалога в проект со схемой `0002`, выполните команду ниже. Замените `+03:00` на смещение времени исходной сессии. Перед обновлением имеющейся базы сделайте резервную копию и проверьте её восстановление по [инструкции](docs/DATABASE.md).
+
+```powershell
+llmc sessions import sessions/session.json --project-id $projectId --timezone +03:00 --dry-run
+```
+
+После проверки числа сообщений и пропущенных файлов повторите команду без `--dry-run`. Исходный JSON сохранится. Для продолжения диалога используйте выданный UUID с `llmc run --session-id UUID`. Сам импорт не обращается к модели.
+
+В PyCharm оставьте скрипт `src/main.py` и рабочий каталог клиента. В поле **Parameters** укажите `--session-id UUID --project src/llm_client/storage --dry-run`, подставив UUID диалога. Для продолжения разговора с прежним набором файлов достаточно `--session-id UUID`. Без `--dry-run` будет вызвана модель.
+
+Чтобы сохранить выбор между запусками, выполните `llmc sessions use --project-id $projectId --session-id $sessionId`. Затем используйте `--database data/llm_client.sqlite3 --dry-run` в PyCharm или после `llmc run`. Выбор по UUID на один запуск не меняет сохранённую пару.
+
+В Python для уже развёрнутой базы можно выполнить аналогичный предпросмотр. Здесь создаётся отдельный пустой диалог.
+
+```python
+from llm_client import LLMClient
+
+with LLMClient(database="data/llm_client.sqlite3") as client:
+    project = client.register_project(".", name="llm_client")
+    session = client.create_session(project.id, title="Проверка из Python")
+    plan = client.ask(project_id=project.id, session_id=session.id, project="src/llm_client/storage", dry_run=True)
+    print(plan.project_id, plan.session_id, plan.estimated_tokens)
+```
+
+В режиме SQLite относительные пути материалов отсчитываются от зарегистрированного корня. Аргумент `--project` по-прежнему задаёт папку для сканирования. Для нового диалога можно указать `--project-id UUID --new-session`. С `--dry-run` такой запуск не создаёт записей.
+
+### Снимки исходников и повторный экспорт Markdown
+
+По умолчанию в SQLite сохраняются пути, хеши и координаты фрагментов. Для хранения полных исходных файлов включите снимки в нужном проекте. Одинаковые байты в пределах проекта хранятся один раз. В примере используется переменная `$projectId` из предыдущего раздела.
+
+```powershell
+llmc projects snapshots --project-id $projectId
+llmc projects snapshots --project-id $projectId --enable
+```
+
+Команда без флага показывает текущий режим. Изменение действует и для запусков из PyCharm в этом проекте SQLite. Предпросмотр не создаёт снимков. Чтобы остановить запись новых снимков, выполните `llmc projects snapshots --project-id $projectId --disable`. Ранее сохранённые версии останутся в БД.
+
+Для восстановления ответа из SQLite подставьте UUID запроса из строки журнала `[request] UUID` в команду `llmc export --request-id UUID`. Команда создаст `outputs/answer_<UUID>.md` без вызова модели. Если вы меняли Markdown вручную, для его замены потребуется `--overwrite`. При работе с другой БД ко всем этим командам добавляйте `--database ПУТЬ`. Подробнее о [снимках и экспорте](docs/DATABASE.md).
+
 ### Запросы к модели (src\main.py)
 
 | Ключ | Что делает |
@@ -80,7 +136,11 @@ print(result.plan.model, result.usage, result.elapsed, result.output_path)
 | `--add c.py` | добавить файлы к текущему набору |
 | `--no-files` | не отправлять файлы в этом запросе (набор сохраняется) |
 | `--task файл.md` | взять задачу из другого файла |
-| `--new-session` | очистить историю и набор файлов (старая сессия сохраняется копией) |
+| `--new-session` | начать с пустой историей и набором файлов. В JSON прежняя сессия сохраняется копией, в SQLite остаётся отдельным диалогом |
+| `--database файл` | использовать развёрнутую SQLite. Без UUID нужен сохранённый выбор |
+| `--project-id UUID` | выбрать зарегистрированный проект. При нескольких диалогах укажите также UUID сессии или начните новую |
+| `--session-id UUID` | продолжить диалог SQLite независимо от модели |
+| `--request-id UUID` | указать UUID операции SQLite. Повтор возвращает статус без нового вызова |
 | `--dry-run` | показать файлы и бюджет, не обращаясь к API |
 
 `--project` принимает только папку, `--files` и `--add` — только файлы. `--project` и `--files` можно указать вместе.
@@ -89,8 +149,8 @@ print(result.plan.model, result.usage, result.elapsed, result.output_path)
 
 Новая задача с набором файлов:
 
-    python src\main.py --new-session --project src --files config\models.yaml pyproject.toml --dry-run
-    python src\main.py --new-session --project src --files config\models.yaml pyproject.toml
+    python src\main.py --new-session --project src/llm_client/storage --files config\models.yaml pyproject.toml --dry-run
+    python src\main.py --new-session --project src/llm_client/storage --files config\models.yaml pyproject.toml
 
 Следующий вопрос по тем же файлам (новый текст в `task.md`):
 
@@ -138,11 +198,11 @@ src/**/dump?.txt
 
 Дополнительно клиент проверяет текст материалов, инструкции, задачи и передаваемой части истории на совпадение с ключом выбранного профиля и некоторые признаки секретов. При совпадении весь запрос останавливается. Возможны пропуски и ложные срабатывания. Заранее исключайте приватные документы по пути, даже если они не содержат паролей.
 
-`--no-files` пропускает чтение набора исходников, но отправляет задачу, инструкцию и историю. Новые правила не удаляют ранее сохранённые сообщения. При переходе к внешнему API используйте `--new-session`, если в истории могли остаться закрытые сведения. Перед отправкой удобно проверить список файлов командой `python src/main.py --project . --new-session --dry-run`.
+`--no-files` пропускает чтение набора исходников, но отправляет задачу, инструкцию и историю. Новые правила не удаляют ранее сохранённые сообщения. При переходе к внешнему API используйте `--new-session`, если в истории могли остаться закрытые сведения. Перед отправкой удобно проверить список файлов командой `python src/main.py --project src/llm_client/storage --new-session --dry-run`.
 
 ## Как работает контекст
 
-### Сессия
+### Сессия в режиме JSON
 
 Сессия хранится в `sessions\session.json`. В ней:
 
@@ -168,7 +228,7 @@ src/**/dump?.txt
 
 | Запуск | Файлы | История | Задача |
 |---|---|---|---|
-| `--new-session --project src` | новый набор, с диска | пусто | `task.md` |
+| `--new-session --project src/llm_client/storage` | новый набор, с диска | пусто | `task.md` |
 | без ключей | набор из сессии, с диска | да | `task.md` |
 | `--no-files` | нет | да | `task.md` |
 
@@ -192,16 +252,16 @@ src/**/dump?.txt
 
 Все части по-прежнему входят в один запрос. Заголовки и номера строк учитываются при оценке токенов. При превышении бюджета клиент сообщает величину превышения до вызова модели.
 
-Проверка из корня проекта без отправки в API
+Для проверки из корня проекта выберите один модуль. На момент приёмки весь `src` с тестовой задачей занимал около 58 464 токенов при бюджете входа 56 000. Лимит зависит от профиля, а оценка от выбранных материалов, инструкции и задачи. При превышении сократите набор и повторите предпросмотр.
 
-    python src/main.py --project src --new-session --dry-run
+    python src/main.py --project src/llm_client/storage --new-session --dry-run
 
 Чтобы увидеть сам текст с нумерацией в PyCharm, выполните в Python
 
 ```python
 from llm_client import LLMClient
 
-plan = LLMClient().ask(project="src", new_session=True, dry_run=True)
+plan = LLMClient().ask(project="src/llm_client/storage", new_session=True, dry_run=True)
 print(plan.tokens_by_section)
 for message in plan.messages:
     print(message["role"], message["content"][:2500])
@@ -212,7 +272,8 @@ for message in plan.messages:
 - Бюджет промпта = `usable_context − max_output` из профиля.
 - Если системный промпт, файлы и задача вместе не помещаются в бюджет, запрос не отправляется. Уменьшите набор файлов.
 - Файлы важнее истории: при нехватке места отбрасываются самые старые сообщения истории.
-- Токены оцениваются приблизительно: токенизатор `cl100k_base` × `tokenizer_safety`. Если сервер возвращает статистику, клиент записывает её в `usage`. При отсутствии статистики поля `usage` равны нулю.
+- Токены оцениваются приблизительно с помощью `cl100k_base` и коэффициента `tokenizer_safety`. В Python и Markdown пропущенные счётчики имеют значение `None`, фактический ноль остаётся нулём. Поле `usage.reasoning` показывает токены рассуждений при наличии данных. В файле сессии JSON формата 2 по-прежнему сохраняются три числовых поля с нулями при отсутствии статистики.
+- Клиент повторяет запрос только после HTTP 429, максимум три попытки с учётом первой. При тайм-ауте, обрыве связи или ошибке сервера автоматической повторной отправки нет. Сервер мог уже принять запрос.
 
 В строке `[budget]` отдельно указаны инструкция, история, материалы, задача и общий итог.
 
@@ -290,8 +351,14 @@ for message in plan.messages:
     src\llm_client\context_manager.py       оценка токенов и обрезка истории
     src\llm_client\project_loader.py        чтение файлов проекта
     src\llm_client\cli.py        команды llmc
+    src\llm_client\storage\      контракты, единица работы и репозитории SQLite
+    src\llm_client\execution.py  выполнение запросов в диалогах SQLite
+    src\llm_client\json_import.py  импорт сессий формата 2
+    src\llm_client\markdown.py   экспорт ответов
+    migrations\                  миграции Alembic
+    data\                        локальные базы и выбранные диалоги (не в git)
     src\llm_client\settings\     загрузка профилей
-    src\llm_client\providers\    обмен с моделью, повторы при сбоях
+    src\llm_client\providers\    обмен с моделью, повторы при HTTP 429
     src\llm_client\context\      сборка сообщений и сессия
     src\llm_client\file_policy.py  проверка файлов и текста
     .llmignore                    пользовательские исключения

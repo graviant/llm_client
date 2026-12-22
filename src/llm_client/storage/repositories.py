@@ -1,0 +1,326 @@
+"""Репозитории для SQLite. Границами транзакции управляет единица работы."""
+from __future__ import annotations
+
+import hashlib
+import ntpath
+from dataclasses import asdict, fields
+from datetime import datetime
+from uuid import UUID, uuid4
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Session
+
+from ..file_policy import FilePolicy
+from . import entities as e
+from . import models as m
+from .entities import RequestStatus as Status
+
+
+class StorageConflict(RuntimeError):
+    """Состояние хранилища изменилось или операция нарушает границы диалога."""
+
+
+class RevisionConflict(StorageConflict):
+    """План построен для другой ревизии сессии."""
+
+
+class SessionBusy(StorageConflict):
+    """У диалога уже есть активный запрос."""
+
+
+def normalize_root_key(path: str) -> str:
+    """Сравнение путей Windows без обращения к рабочему дереву."""
+    return ntpath.normcase(ntpath.normpath(path))
+
+
+def _entity(cls, row):
+    return cls(**{f.name: getattr(row, f.name) for f in fields(cls)})
+
+
+class _Repository:
+    def __init__(self, session: Session):
+        self._session = session
+
+    @property
+    def db(self) -> Session:
+        # Session.close() сама по себе допускает повторное открытие ресурса.
+        if not self._session.in_transaction():
+            raise RuntimeError("Репозиторий вне активной транзакции")
+        return self._session
+
+
+class SQLProjectRepository(_Repository):
+    def get(self, project_id: UUID) -> e.Project | None:
+        row = self.db.get(m.Project, project_id)
+        return _entity(e.Project, row) if row else None
+
+    def find_by_root(self, root_key: str) -> e.Project | None:
+        key = normalize_root_key(root_key)
+        row = self.db.scalar(sa.select(m.Project).where(m.Project.root_key == key))
+        return _entity(e.Project, row) if row else None
+
+    def list_projects(self) -> list[e.Project]:
+        rows = self.db.scalars(sa.select(m.Project).order_by(m.Project.name, m.Project.id))
+        return [_entity(e.Project, row) for row in rows]
+
+    def set_snapshots(self, project_id: UUID, enabled: bool) -> bool:
+        stmt = sa.update(m.Project).where(m.Project.id == project_id).values(snapshot_enabled=enabled)
+        return self.db.execute(stmt).rowcount == 1
+
+    def save(self, project: e.Project) -> None:
+        data = asdict(project)
+        data["root_key"] = normalize_root_key(project.root_path)
+        stmt = insert(m.Project).values(**data)
+        changes = {key: data[key] for key in ("name", "root_path", "root_key", "snapshot_enabled")}
+        self.db.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=changes))
+
+
+def _validate_pair(question: e.Message, answer: e.Message, number: int) -> None:
+    if (question.role != "user" or answer.role != "assistant"
+            or question.request_id != answer.request_id
+            or (question.sequence_number, answer.sequence_number) != (number, number + 1)
+            or not question.content.strip() or not answer.content.strip()):
+        raise ValueError("Нарушена пара сообщений")
+    for item in (question, answer):
+        FilePolicy().check_text(item.content, "сообщение")
+
+
+class SQLSessionRepository(_Repository):
+    _info = sa.select(*(getattr(m.ChatSession, f.name) for f in fields(e.SessionInfo)))
+
+    def get_info(self, session_id: UUID) -> e.SessionInfo | None:
+        row = self.db.execute(self._info.where(m.ChatSession.id == session_id)).first()
+        return _entity(e.SessionInfo, row) if row else None
+
+    def list_sessions(self, project_id: UUID) -> list[e.SessionInfo]:
+        stmt = self._info.where(m.ChatSession.project_id == project_id).order_by(
+            m.ChatSession.updated_at.desc(), m.ChatSession.id)
+        return [_entity(e.SessionInfo, row) for row in self.db.execute(stmt)]
+
+    def find_import(self, project_id: UUID, import_hash: str) -> e.SessionInfo | None:
+        row = self.db.execute(self._info.where(
+            m.ChatSession.project_id == project_id, m.ChatSession.import_hash == import_hash)).first()
+        return _entity(e.SessionInfo, row) if row else None
+
+    def get(self, project_id: UUID, session_id: UUID) -> e.SessionState | None:
+        row = self.db.scalar(sa.select(m.ChatSession).where(
+            m.ChatSession.project_id == project_id, m.ChatSession.id == session_id))
+        if row is None:
+            return None
+        history = self.db.scalars(sa.select(m.Message).where(
+            m.Message.session_id == session_id).order_by(m.Message.sequence_number))
+        return e.SessionState(_entity(e.SessionInfo, row),
+                              tuple(e.SelectedFile(**item) for item in row.selected_files),
+                              tuple(_entity(e.Message, item) for item in history))
+
+    def check_import_schema(self) -> None:
+        columns = sa.inspect(self.db.connection()).get_columns("sessions")
+        if not any(c["name"] == "import_metadata" for c in columns):
+            raise ValueError("Для импорта нужна миграция Alembic 0002. Сделайте резервную копию БД.")
+
+    def related_import(self, info: e.SessionInfo, source_key: str, created: str) -> bool:
+        table = m.ChatSession
+        meta = table.import_metadata
+        return bool(self.db.scalar(sa.select(sa.exists().where(
+            table.project_id == info.project_id, table.import_hash != info.import_hash,
+            sa.or_(meta["source_key"].as_string() == source_key,
+                   meta["created"].as_string() == created)))))
+
+    @staticmethod
+    def _new_values(session: e.SessionState) -> dict:
+        messages = session.messages
+        if len(messages) % 2 or any(item.request_id is not None for item in messages):
+            raise ValueError("Для новой сессии допустимы только полные импортированные пары")
+        for i in range(0, len(messages), 2):
+            _validate_pair(messages[i], messages[i + 1], i + 1)
+        return dict(**asdict(session.info), selected_files=[asdict(item) for item in session.selected_files])
+
+    def create(self, session: e.SessionState) -> None:
+        self.db.add(m.ChatSession(**self._new_values(session)))
+        self.db.flush()
+        self._add_messages(session.info.id, session.messages)
+
+    def import_once(self, session: e.SessionState, metadata: dict) -> e.SessionInfo:
+        info = session.info
+        if not info.import_hash:
+            raise ValueError("Требуется хеш импорта")
+        stmt = insert(m.ChatSession.__table__).values(**self._new_values(session), import_metadata=metadata)
+        if self.db.execute(stmt.on_conflict_do_nothing(index_elements=["project_id", "import_hash"])).rowcount:
+            self._add_messages(info.id, session.messages)
+            return info
+        existing = self.find_import(info.project_id, info.import_hash)
+        if existing is None:
+            raise StorageConflict("Не удалось определить результат импорта")
+        return existing
+
+    def _add_messages(self, session_id, messages):
+        self.db.add_all(m.Message(session_id=session_id, **asdict(item)) for item in messages)
+        self.db.flush()
+
+    def append_turn(self, session_id: UUID, expected_revision: int,
+                    question: e.Message, answer: e.Message,
+                    selected_files: tuple[e.SelectedFile, ...] | None) -> None:
+        _validate_pair(question, answer, question.sequence_number)
+        if question.request_id is None:
+            raise ValueError("Для нового хода требуется UUID запроса")
+        # Допустимы оба порядка записи внутри одной транзакции.
+        completed_here = question.request_id in self.db.info["completed"]
+        status = Status.COMPLETED if completed_here else Status.RUNNING
+        matching_request = sa.select(m.LLMRequest.id).where(
+            m.LLMRequest.session_id == session_id, m.LLMRequest.id == question.request_id,
+            m.LLMRequest.status == status.value).exists()
+        changes = dict(updated_at=answer.created_at, revision=expected_revision + 1)
+        if selected_files is not None:
+            changes["selected_files"] = [asdict(item) for item in selected_files]
+        last = sa.select(sa.func.coalesce(sa.func.max(m.Message.sequence_number), 0)).where(
+            m.Message.session_id == session_id).scalar_subquery()
+        stmt = sa.update(m.ChatSession).where(
+            m.ChatSession.id == session_id, m.ChatSession.revision == expected_revision,
+            matching_request, last == question.sequence_number - 1
+        ).values(**changes).execution_options(synchronize_session=False)
+        if self.db.execute(stmt).rowcount != 1:
+            if not self.db.scalar(sa.select(matching_request)):
+                raise StorageConflict("Запрос не выполняется в этой сессии")
+            raise RevisionConflict("Изменилась ревизия или порядок сообщений")
+        self._add_messages(session_id, (question, answer))
+        self.db.info["turns"].add(question.request_id)
+
+
+def _check_parameters(value):
+    """Защита границы хранения. Адаптер передаёт только параметры генерации."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower().replace("-", "_") in {
+                "api_key", "apikey", "authorization", "password", "token", "access_token",
+                "headers", "extra_headers", "messages", "base_url", "connection_string", "client_secret",
+            }:
+                raise ValueError("Недопустимое поле параметров запроса")
+            _check_parameters(item)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _check_parameters(item)
+    elif isinstance(value, str):
+        FilePolicy().check_text(value, "параметры запроса")
+
+
+def _insert_if(db, table, values, condition):
+    """Проверка условия и вставка одним оператором без гонки между SELECT и INSERT."""
+    columns = table.__table__.c
+    source = sa.select(*(sa.literal(v, type_=columns[k].type) for k, v in values.items())).where(condition)
+    stmt = insert(table.__table__).from_select(list(values), source).on_conflict_do_nothing()
+    return db.execute(stmt).rowcount == 1
+
+
+class SQLRequestRepository(_Repository):
+    def get_answer(self, request_id: UUID) -> e.StoredAnswer | None:
+        req, msg, ctx = m.LLMRequest, m.Message, m.RequestContext
+        files = sa.select(sa.func.count(sa.distinct(ctx.relative_path))).where(
+            ctx.request_id == request_id).scalar_subquery()
+        stmt = sa.select(req.profile_name, req.model_name, msg.content, req.finish_reason,
+                         *(getattr(req, f.name) for f in fields(e.RequestStats)),
+                         files.label("file_count")).join_from(req, msg, msg.request_id == req.id).where(
+            req.id == request_id, req.status == Status.COMPLETED.value,
+            msg.session_id == req.session_id, msg.role == "assistant")
+        row = self.db.execute(stmt).one_or_none()
+        if row is None:
+            return None
+        return e.StoredAnswer(row.profile_name, row.model_name, row.content, row.finish_reason,
+                              _entity(e.RequestStats, row), row.file_count)
+
+    def get(self, request_id: UUID) -> e.RequestState | None:
+        row = self.db.get(m.LLMRequest, request_id)
+        if row is None:
+            return None
+        return e.RequestState(row.id, row.session_id, Status(row.status), row.created_at,
+                              row.started_at, row.finished_at, row.finish_reason, row.error_code,
+                              _entity(e.RequestStats, row))
+
+    def reserve(self, request: e.PreparedRequest, created_at: datetime) -> tuple[e.RequestState, bool]:
+        _check_parameters(request.parameters)
+        metadata = asdict(request.plan_metadata)
+        metadata.update(message_ids=[str(mid) for mid in request.plan_metadata.message_ids],
+                        revision=request.revision)
+        owner = sa.select(m.ChatSession.id).where(
+            m.ChatSession.id == request.session_id, m.ChatSession.project_id == request.project_id)
+        values = dict(id=request.id, session_id=request.session_id, created_at=created_at,
+                      status=Status.PENDING.value, profile_name=request.profile_name,
+                      provider=request.provider, model_name=request.model_name,
+                      parameters=request.parameters, plan_metadata=metadata)
+        created = _insert_if(self.db, m.LLMRequest, values,
+                             owner.where(m.ChatSession.revision == request.revision).exists())
+        if not created and self.db.scalar(owner) is None:
+            raise StorageConflict("Сессия не принадлежит проекту")
+        state = self.get(request.id)
+        if state is not None:
+            if state.session_id != request.session_id:
+                raise StorageConflict("UUID запроса занят другим диалогом")
+            return state, created
+        if self.db.scalar(owner.where(m.ChatSession.revision == request.revision)) is None:
+            raise RevisionConflict("План построен для другой ревизии")
+        raise SessionBusy("Запрос уже выполняется")
+
+    def transition(self, expected: Status, state: e.RequestState) -> bool:
+        failures = {Status.FAILED, Status.CANCELLED, Status.INTERRUPTED}
+        allowed = {Status.PENDING: failures | {Status.RUNNING},
+                   Status.RUNNING: failures | {Status.COMPLETED}}
+        if state.status not in allowed.get(expected, set()):
+            return False
+        changes = dict(status=state.status.value)
+        if state.status == Status.RUNNING:
+            changes["started_at"] = state.started_at or m.utc_now()
+        else:
+            changes.update(finished_at=state.finished_at or m.utc_now(),
+                           finish_reason=state.finish_reason, error_code=state.error_code,
+                           **asdict(state.stats))
+        stmt = sa.update(m.LLMRequest).where(
+            m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id,
+            m.LLMRequest.status == expected.value).values(**changes)
+        updated = self.db.execute(stmt).rowcount == 1
+        if updated and state.status == Status.COMPLETED:
+            self.db.info["completed"].add(state.id)
+        return updated
+
+
+class SQLContextRepository(_Repository):
+    def add(self, request_id: UUID, fragments: tuple[e.ContextFragment, ...]) -> None:
+        project = self.db.execute(sa.select(m.Project.id, m.Project.snapshot_enabled)
+            .join(m.ChatSession, m.ChatSession.project_id == m.Project.id)
+            .join(m.LLMRequest, m.LLMRequest.session_id == m.ChatSession.id)
+            .where(m.LLMRequest.id == request_id, m.LLMRequest.status == Status.RUNNING.value)).first()
+        if project is None:
+            raise StorageConflict("Контекст можно записать только для выполняемого запроса")
+        ids = {item.blob_id for item in fragments if item.blob_id is not None}
+        if ids:
+            hashes = dict(self.db.execute(sa.select(m.ContextBlob.id, m.ContextBlob.sha256).where(
+                m.ContextBlob.id.in_(ids), m.ContextBlob.project_id == project.id)).all())
+            if not project.snapshot_enabled or any(
+                    f.blob_id is not None and hashes.get(f.blob_id) != f.sha256 for f in fragments):
+                raise StorageConflict("Недопустимый снимок для проекта или версии файла")
+        self.db.add_all(m.RequestContext(request_id=request_id, **asdict(f)) for f in fragments)
+        self.db.flush()
+
+    def list_fragments(self, request_id: UUID) -> list[e.ContextFragment]:
+        rows = self.db.scalars(sa.select(m.RequestContext).where(
+            m.RequestContext.request_id == request_id).order_by(m.RequestContext.position))
+        return [_entity(e.ContextFragment, row) for row in rows]
+
+    def get_or_create_blob(self, project_id: UUID, sha256: str, content: bytes) -> UUID:
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise ValueError("Хеш не соответствует содержимому снимка")
+        enabled = sa.select(m.Project.id).where(
+            m.Project.id == project_id, m.Project.snapshot_enabled.is_(True)).exists()
+        blob_id = uuid4()
+        values = dict(id=blob_id, project_id=project_id, sha256=sha256,
+                      size_bytes=len(content), content=content)
+        if _insert_if(self.db, m.ContextBlob, values, enabled):
+            return blob_id
+        existing = self.db.scalar(sa.select(m.ContextBlob.id).where(
+            m.ContextBlob.project_id == project_id, m.ContextBlob.sha256 == sha256, enabled))
+        if existing is None:
+            raise StorageConflict("Для проекта не включены снимки")
+        return existing
+
+    def read_blob(self, project_id: UUID, blob_id: UUID) -> bytes | None:
+        return self.db.scalar(sa.select(m.ContextBlob.content).where(
+            m.ContextBlob.project_id == project_id, m.ContextBlob.id == blob_id))

@@ -53,10 +53,10 @@ def test_scan_never_sends_exclusions(run_client, tmp_path):
 def test_explicit_block_before_hash_or_api(run_client, tmp_path, flag):
     write(tmp_path / "other/.llmignore", "sub/*.txt")
     private = write(tmp_path / "other/sub/input.txt")
-    with patch("llm_client.application.file_sha256") as hash_file:
+    with patch("llm_client.preparation.read_source") as read_file:
         with pytest.raises(FileBlocked, match="llmignore"):
             run_client(flag, private)
-        hash_file.assert_not_called()
+        read_file.assert_not_called()
     run_client.factory.assert_not_called()
 
 
@@ -71,9 +71,9 @@ def test_session_rechecks_rules_and_no_files_skips_read(run_client, tmp_path):
         run_client()
     run_client.factory.assert_not_called()
     assert session.read_bytes() == before
-    with patch("llm_client.application.file_sha256") as hash_file:
+    with patch("llm_client.preparation.read_source") as read_file:
         run_client("--no-files")
-        hash_file.assert_not_called()
+        read_file.assert_not_called()
     assert json.loads(session.read_text("utf-8"))["files"][0]["path"] == str(source)
 
 

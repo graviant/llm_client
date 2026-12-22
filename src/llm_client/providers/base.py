@@ -9,15 +9,33 @@ from llm_client.settings.profiles import ModelProfile
 
 @dataclass
 class Usage:
-    prompt: int = 0
-    completion: int = 0
-    total: int = 0
+    prompt: int | None = None
+    completion: int | None = None
+    total: int | None = None
+    reasoning: int | None = None
+
+    def legacy_json(self) -> dict[str, int]:
+        """Сохранить прежнее представление статистики только для JSON формата 2."""
+        return {"prompt": self.prompt or 0, "completion": self.completion or 0, "total": self.total or 0}
+
+    def update_from_api(self, data) -> None:
+        """Поток может уточнять отдельные счётчики. Значения не суммируются."""
+        incoming = self.from_api(data)
+        for name in ("prompt", "completion", "total", "reasoning"):
+            value = getattr(incoming, name)
+            if value is not None:
+                setattr(self, name, value)
 
     @classmethod
     def from_api(cls, u) -> "Usage":
-        if u is None:
-            return cls()
-        return cls(u.prompt_tokens or 0, u.completion_tokens or 0, u.total_tokens or 0)
+        def value(obj, key):
+            return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+        reasoning = value(value(u, "completion_tokens_details"), "reasoning_tokens")
+        if reasoning is None:
+            reasoning = value(u, "reasoning_tokens")
+        return cls(value(u, "prompt_tokens"), value(u, "completion_tokens"),
+                   value(u, "total_tokens"), reasoning)
 
 
 @dataclass
