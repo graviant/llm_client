@@ -21,6 +21,7 @@ from .json_import import ImportResult, import_json
 from .markdown import write_answer
 from .preparation import RequestData, prepare_request, request_stats
 from .pricing import Tariff, calculate_cost, load_tariff
+from .prompt_catalog import PromptCatalog
 from .project_loader import common_root, file_label, scan_project
 from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
@@ -51,6 +52,7 @@ class TaskRequest:
     session_id: UUID | str | None = None
     context: str = "default"
     preset: str | None = None
+    prompt: str | None = None
 
 
 @dataclass
@@ -74,6 +76,9 @@ class ContextPlan:
     history_pairs_skipped: int = 0
     history_message_ids: tuple[UUID, ...] = ()
     tariff: Tariff | None = None
+    prompt_name: str = "analyst"
+    instruction_sha256: str = ""
+    instruction_tokens: int = 0
 
     @property
     def remaining_tokens(self) -> int:
@@ -151,6 +156,10 @@ class LLMClient:
             if self._uow_factory is None:
                 self._uow_factory, self._dispose = open_database(self._database)
             return Catalog(self._uow_factory)
+
+    def list_prompts(self) -> list[str]:
+        """Доступные имена инструкций без текста."""
+        return PromptCatalog(self.base_dir, FilePolicy()).names()
 
     def register_project(self, root: str | Path, name: str | None = None) -> Project:
         return self._catalog().register_project(Path(root), name)
@@ -340,7 +349,7 @@ class LLMClient:
             policy.check_text(profile.preset, 'имя пресета')
         self._log(f'[profile] {profile.name}, model={profile.model}, context={profile.context}, '
                   f'preset={profile.preset or "—"}')
-        prompt = self._read_required(self.base_dir / 'prompts' / 'analyst.md', policy)
+        prompt_name, prompt = PromptCatalog(self.base_dir, policy).load(request.prompt)
         if request.task is None:
             path = Path(request.task_file) if request.task_file is not None else self.base_dir / 'task.md'
             task = self._read_required(path, policy)
@@ -355,7 +364,7 @@ class LLMClient:
         else:
             files, root = self._select_files(request, list(old_files), root, policy, execution is not None)
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
-                                      old_files, request_id, snapshots)
+                                      old_files, request_id, snapshots, prompt_name)
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
             if not (request.new_session and request.dry_run):
@@ -474,13 +483,13 @@ class LLMClient:
     def _build_plan(self, profile: ModelProfile, system_prompt: str, task: str,
                     session: Session | SessionState, send: list[Path] | None, policy: FilePolicy,
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
-                    snapshots: bool) -> tuple[ContextPlan, RequestData]:
+                    snapshots: bool, prompt_name: str) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
         tariff = load_tariff(self.base_dir / 'config' / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
-                               policy=policy, log=self._log)
+                               policy=policy, log=self._log, prompt_name=prompt_name)
         send = send or []
         for index, (path, selected) in enumerate(zip(send, data.selected_files or (), strict=True), 1):
             label = file_label(path, root, index)
@@ -497,6 +506,8 @@ class LLMClient:
             usable_context=meta.usable_context, max_output=meta.max_output, parameters=data.parameters,
             history_pairs_included=meta.history_pairs_included, history_pairs_skipped=meta.history_pairs_skipped,
             history_message_ids=meta.message_ids, tariff=meta.tariff,
+            prompt_name=prompt_name, instruction_sha256=meta.instruction_sha256,
+            instruction_tokens=costs["system"],
         )
         self._log_plan(plan)
         return plan, data
@@ -516,6 +527,8 @@ class LLMClient:
                   f'бюджет входа {plan.prompt_budget:,}')
         self._log(f'[history] пар в диалоге: {plan.history_pairs_total}, '
                   f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped}')
+        self._log(f'[prompt] {plan.prompt_name} | SHA-256={plan.instruction_sha256} | '
+                  f'оценка ≈{plan.instruction_tokens:,} токенов')
         costs = plan.tokens_by_section
         self._log(f'[budget] инструкция ≈{costs["system"]:,}, история ≈{costs["history"]:,}, '
                   f'материалы ≈{costs["materials"]:,}, задача ≈{costs["task"]:,}, '
@@ -523,7 +536,7 @@ class LLMClient:
 
     def _save(self, session: Session, plan: ContextPlan, task: str, res: ChatResult) -> TaskResult:
         answer, reason = res.content, res.finish_reason
-        stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S_%f')
+        stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S_%f') + '_' + uuid4().hex
         labels = [file_label(p, session.project_root, i) for i, p in enumerate(plan.files, 1)]
         cost = calculate_cost(res.usage, plan.tariff)
         billing = {}
@@ -536,7 +549,11 @@ class LLMClient:
         if backup:
             self._log(f'[backup] {backup}')
 
-        out = self._export(plan, res, stamp)
+        try:
+            out = self._export(plan, res, stamp)
+        except OSError:
+            self._log('[warn] Ответ сохранён в JSON. Экспорт Markdown не выполнен.')
+            out = None
         return TaskResult(plan, answer, reason, res.usage, res.elapsed, out, session.path, backup, cost_usd_nano=cost)
 
     def _export(self, plan: ContextPlan, res: ChatResult, stamp: str) -> Path:

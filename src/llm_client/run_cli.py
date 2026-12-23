@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
     ap.add_argument('--request-id', type=UUID, help='UUID операции для защиты от повторной отправки')
     ap.add_argument('--model', help='Имя профиля из config/models.yaml')
     ap.add_argument('--context', default='default', help='Режим контекста: default (из профиля), 16k, 32k')
+    ap.add_argument('--prompt', help='Имя системной инструкции из prompts (обычно analyst)')
     ap.add_argument('--preset', help='Пресет генерации из config/models.yaml на один запрос')
     ap.add_argument('--project', type=Path, help='Заменить набор файлов: все текстовые файлы папки')
     ap.add_argument('--files', type=Path, nargs='+', default=(), help='Заменить набор файлов: указанные файлы')

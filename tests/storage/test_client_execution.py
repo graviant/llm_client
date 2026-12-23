@@ -751,3 +751,64 @@ def test_acceptance_mixed_costs(env, config):
         assert {r.key: r.cost_usd_nano for r in report.groups} == {"test-cloud": 0, "test-local": None}
         assert reopened.ask(request_id=results[0].request_id).cost_usd_nano == 0
     assert env.chat.call_count == 4
+
+def test_switch_prompt_persists_metadata_history_and_files(env, config):
+    config.write_text(config.read_text("utf-8").replace("context_window: 1500", "context_window: 32768"),
+                      encoding="utf-8")
+    review = env.base / "prompts/reviewer.md"
+    review.write_text("review", encoding="utf-8")
+    first = env.client.ask("first", files=[env.source])
+    before, _, _ = read(env, first.request_id)
+    defaults = env.client.ask("next", dry_run=True)
+    preview = env.client.ask("next", prompt="reviewer", dry_run=True)
+    assert defaults == env.client.ask("next", dry_run=True)
+    assert preview.files == defaults.files == [env.source]
+    assert preview.instruction_sha256 != defaults.instruction_sha256
+    assert read(env, first.request_id)[0] == before
+    for changes in ({"context": "16k"}, {"context": "32k"}, {"model": "local"}, {"preset": "code"}):
+        plan = env.client.ask("next", prompt="reviewer", dry_run=True, **changes)
+        assert plan.instruction_sha256 == preview.instruction_sha256
+        assert plan.files == preview.files
+    second = env.client.ask("next", prompt="reviewer")
+    assert second.plan == preview
+    review.write_text("changed", encoding="utf-8")
+    changed = env.client.ask("next", prompt="reviewer", dry_run=True)
+    assert changed.instruction_sha256 != second.plan.instruction_sha256
+    review.unlink()
+    with LLMClient(env.base, provider_factory=env.provider, uow_factory=env.factory,
+                   stored_session=env.binding) as reopened:
+        _, previous, _ = read(env, second.request_id)
+        calls = env.chat.call_count
+        assert reopened.ask(request_id=second.request_id, prompt="reviewer") == previous
+        assert env.chat.call_count == calls
+        assert reopened.export_answer(second.request_id).is_file()
+        third = reopened.ask("third")
+    session, _, _ = read(env, third.request_id)
+    assert len(session.messages) == 6 and third.session_id == first.session_id
+    assert third.project_id == first.project_id
+    assert third.plan.files == first.plan.files
+    assert [call.args[0][0]["content"] for call in env.chat.call_args_list] == [
+        first.plan.messages[0]["content"], "review", first.plan.messages[0]["content"]]
+    with env.engine.connect() as conn:
+        for result, name in [(first, "analyst"), (second, "reviewer"), (third, "analyst")]:
+            meta = conn.scalar(sa.select(m.LLMRequest.plan_metadata).where(m.LLMRequest.id == result.request_id))
+            assert meta["prompt_name"] == name
+            assert meta["instruction_sha256"] == result.plan.instruction_sha256
+            assert meta["tokens_by_section"]["system"] == result.plan.instruction_tokens
+    # Эмуляция старой записи без поля имени, без миграции схемы.
+    with env.engine.begin() as conn:
+        meta = conn.scalar(sa.select(m.LLMRequest.plan_metadata).where(m.LLMRequest.id == first.request_id))
+        del meta["prompt_name"]
+        conn.execute(sa.update(m.LLMRequest).where(m.LLMRequest.id == first.request_id).values(plan_metadata=meta))
+    assert env.client.ask(request_id=first.request_id).status == S.COMPLETED
+    assert env.client.export_answer(first.request_id).is_file()
+
+
+def test_bad_prompt_does_not_register_sqlite(env):
+    rid = uuid4()
+    for name in ("missing", "../outside"):
+        for preview in (True, False):
+            with pytest.raises(ValueError):
+                env.client.ask(prompt=name, request_id=rid, dry_run=preview)
+    assert read(env, rid) == (SessionState(env.info), None, [])
+    env.provider.assert_not_called()

@@ -153,9 +153,9 @@ llmc run --model pplx-glm --context 32k --preset code --dry-run
 
 При отсутствии завершённых запросов обе процентные доли равны `None`. Пустая выборка возвращает нулевые количества и неизвестные суммы. `format_report(report)` даёт то же текстовое представление, что и CLI.
 
-## Переключение системной инструкции (план 0.5.1)
+## Переключение системной инструкции (0.5.1)
 
-Следующие примеры описывают будущий интерфейс. Сейчас `llmc run` и `src/main.py` используют `prompts/analyst.md` для каждого нового запроса.
+`llmc run`, `src/main.py` и Python API по умолчанию используют `prompts/analyst.md`; явный выбор действует только для одного запроса.
 
 | Действие | CLI или аргументы запуска PyCharm | Python |
 |---|---|---|
@@ -163,7 +163,7 @@ llmc run --model pplx-glm --context 32k --preset code --dry-run
 | Выбрать роль на один запрос | `--prompt reviewer` | `prompt="reviewer"` |
 | Вернуться к обычной работе | Убрать `--prompt reviewer` из строки запуска | В следующем вызове опустить `prompt` |
 
-Пример сравнения в текущем диалоге без отправки после реализации 0.5.1
+Пример сравнения в текущем диалоге без отправки
 
 ```powershell
 llmc prompts
@@ -174,7 +174,7 @@ llmc run --model gemini-flash --context 32k --preset code --dry-run
 
 Для SQLite во всех трёх вызовах укажите одну и ту же БД и UUID диалога. В PyCharm аргументы `src/main.py` совпадают с аргументами после `llmc run`. Если имя оставлено в конфигурации запуска PyCharm, IDE передаст его при каждом запуске.
 
-Пример будущего Python API для уже созданного `client`
+Пример Python API для уже созданного `client`
 
 ```python
 options = dict(model="gemini-flash", context="32k", preset="code", dry_run=True)
@@ -184,7 +184,7 @@ review = client.ask(task, prompt="reviewer", **options)
 again = client.ask(task, prompt=None, **options)
 ```
 
-`llmc prompts` покажет доступные имена без расширения и отметит обычную инструкцию. Для выбора укажите имя, например `strict-analyst` для `prompts/strict-analyst.md`. Путь, пустое значение или недоступное имя вызовут ошибку. В предпросмотре будут видны имя, SHA-256 и оценка токенов инструкции. `--no-files` исключает материалы, сохраняя инструкцию и историю.
+`llmc prompts` и `client.list_prompts()` показывают доступные имена без расширения; CLI отмечает обычную инструкцию. Для выбора укажите имя, например `strict-analyst` для `prompts/strict-analyst.md`. Путь, пустое значение или недоступное имя вызовут ошибку. В предпросмотре видны имя, SHA-256 и оценка токенов инструкции (`ContextPlan.prompt_name`, `instruction_sha256`, `instruction_tokens`). `--no-files` исключает материалы, сохраняя инструкцию и историю.
 
 ## Рабочее окно 0.9.0
 

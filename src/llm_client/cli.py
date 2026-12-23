@@ -159,6 +159,18 @@ def use_session(project_id: UUID = typer.Option(...), session_id: UUID = typer.O
 
 
 @app.command()
+def prompts():
+    """Доступные системные инструкции (* — обычная)."""
+    try:
+        with LLMClient() as client:
+            names = client.list_prompts()
+        for name in names:
+            typer.echo(f"{'*' if name == 'analyst' else ' '} {name}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command()
 def profiles():
     """Список профилей из config/models.yaml (* — по умолчанию)."""
     default, names = list_profiles()

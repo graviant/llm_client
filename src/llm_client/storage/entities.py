@@ -102,6 +102,7 @@ class PlanMetadata:
     history_pairs_included: int = 0
     history_pairs_skipped: int = 0
     tariff: Tariff | None = None
+    prompt_name: str | None = None
 
 
 @dataclass(frozen=True)
