@@ -1,13 +1,85 @@
-"""Повтор только после явного отказа из-за лимита запросов."""
+"""Безопасная диагностика и повтор только после явного отказа HTTP 429."""
 from __future__ import annotations
 
+import math
 import random
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from email.utils import parsedate_to_datetime
 from typing import Callable, TypeVar
 
 from openai import APIStatusError
 
+from .base import RateLimitEvent
+
 T = TypeVar("T")
+_observer: ContextVar[Callable[[RateLimitEvent, int], None] | None] = ContextVar(
+    "rate_limit_observer", default=None)
+_REASONS = {
+    "request_rate": "лимит частоты запросов",
+    "token_rate": "лимит расхода токенов",
+    "overloaded": "перегрузка модели",
+    "unknown": "причина не определена",
+}
+
+
+class RateLimitExceeded(RuntimeError):
+    """Безопасное сообщение вместо тела HTTP-ответа SDK."""
+
+    def __init__(self, event: RateLimitEvent, attempts: int):
+        self.event = event
+        super().__init__(describe(event, attempts))
+
+
+@contextmanager
+def observe_rate_limits(callback: Callable[[RateLimitEvent, int], None]):
+    """Обработчик действует только во время одного вызова провайдера."""
+    token = _observer.set(callback)
+    try:
+        yield
+    finally:
+        _observer.reset(token)
+
+
+def _reason(body: object) -> str:
+    if not isinstance(body, dict):
+        return "unknown"
+    error = body.get("error", body)
+    if not isinstance(error, dict):
+        return "unknown"
+    message = error.get("message")
+    text = message.strip().lower() if isinstance(message, str) else ""
+    if text.startswith("request rate limit exceeded"):
+        return "request_rate"
+    if text.startswith("token rate limit exceeded"):
+        return "token_rate"
+    if text.startswith("upstream model is overloaded"):
+        return "overloaded"
+    return "unknown"
+
+
+def _retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                return None
+            seconds = max(0.0, date.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def describe(event: RateLimitEvent, attempts: int) -> str:
+    after = "нет" if event.retry_after is None else f"{event.retry_after:g} с"
+    action = "попытки исчерпаны" if event.delay is None else f"повтор через {event.delay:.2f} с"
+    return (f"HTTP 429 | {_REASONS[event.reason]} | попытка {event.attempt}/{attempts} | "
+            f"Retry-After: {after} | {action}")
 
 
 def with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 2.0,
@@ -16,12 +88,21 @@ def with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 2.0,
         try:
             return fn()
         except APIStatusError as e:
-            if e.status_code != 429 or i == attempts:
+            if e.status_code != 429:
                 raise
-            reason = f"HTTP {e.status_code}"
-            after = e.response.headers.get("retry-after")
-            delay = float(after) if after and after.isdigit() else None
-        delay = delay or base_delay * 2 ** (i - 1) + random.uniform(0, 1)
-        log(f"[retry] {reason}, попытка {i}/{attempts}, пауза {delay:.1f} c")
+            headers = e.response.headers
+            after = _retry_after(headers.get("retry-after") or headers.get("Retry-After"))
+            reason = _reason(e.body)
+        delay = None
+        if i < attempts:
+            delay = after if after is not None else base_delay * 2 ** (i - 1) + random.uniform(0, 1)
+        event = RateLimitEvent(i, reason, after, delay)
+        observer = _observer.get()
+        if observer is None:
+            log(f"[retry] {describe(event, attempts)}")
+        else:
+            observer(event, attempts)
+        if delay is None:
+            raise RateLimitExceeded(event, attempts)
         time.sleep(delay)
     raise RuntimeError("недостижимо")

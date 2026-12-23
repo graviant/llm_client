@@ -5,20 +5,30 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from .providers.base import Usage
+from .pricing import format_cost
 from .storage.entities import StoredAnswer
+from .usage import UsageComparison
 
 
 def write_answer(path: Path, answer: StoredAnswer, *, overwrite: bool = False,
                  elapsed_seconds: float | None = None) -> Path:
     stats = answer.stats
-    usage = Usage(stats.prompt_tokens, stats.completion_tokens, stats.total_tokens, stats.reasoning_tokens)
+    usage = stats.usage()
+    comparison = UsageComparison.from_usage(answer.estimated_prompt_tokens, usage)
     if elapsed_seconds is None and stats.elapsed_ms is not None:
         elapsed_seconds = stats.elapsed_ms / 1000
     elapsed = "нет данных" if elapsed_seconds is None else f"{elapsed_seconds:.1f} c"
+    billing = f"Стоимость: {format_cost(stats.cost_usd_nano)}\n"
+    if answer.tariff is not None:
+        rate = answer.tariff
+        cached = answer.cached_tokens if answer.cached_tokens is not None else "—"
+        billing += (f"Тариф: {rate.provider}, {rate.effective_from}, USD за 1 млн токенов. "
+                    f"Вход {rate.input}, чтение кеша {rate.cached_input or rate.input}, "
+                    f"ответ {rate.output}. Из кеша: {cached}. Источник: {rate.source}\n")
     text = (f"# Ответ {answer.profile_name}\n\nmodel: {answer.model_name}\n"
             f"finish_reason: {answer.finish_reason}\n"
             f"usage: {usage}\n"
+            f"Токены: {comparison.summary()}\n{billing}"
             f"время: {elapsed}\n"
             f"файлы: {answer.file_count}\n\n---\n\n{answer.content}")
     path.parent.mkdir(exist_ok=True)

@@ -110,6 +110,8 @@ def test_shared_parameters_and_isolation(options, monkeypatch):
     data = prepare_request(**options)
     sdk.assert_not_called()
     assert data.metadata.merge_user_messages and data.metadata.prompt_budget == 1130
+    assert data.metadata.max_output == 70
+    assert data.metadata.prompt_budget + data.metadata.max_output == data.metadata.usable_context
     assert data.request.parameters["temperature"] == 0.1 and data.request.parameters["top_p"] == 0.9
     assert data.request.parameters["extra_body"] == {"top_k": 23, "min_p": 0.1}
     create = sdk.return_value.chat.completions.create
@@ -120,9 +122,10 @@ def test_shared_parameters_and_isolation(options, monkeypatch):
 
 def test_safe_metadata(options):
     marker = "private-test-value"
-    options["profile"] = replace(options["profile"], extra={
+    options["profile"] = replace(options["profile"], capabilities=Capabilities(json_schema=True), extra={
         "headers": {"Authorization": marker}, "custom": [{"nested": marker}],
-        "response_format": {"type": "json_schema", "json_schema": {"description": marker}},
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "test", "schema": {"type": "object", "description": marker}}},
         "top_k": 42,
     })
     req = prepare_request(**options).request

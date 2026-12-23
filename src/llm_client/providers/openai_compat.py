@@ -8,6 +8,7 @@ from openai import OpenAI
 
 from llm_client.providers.base import ChatResult, Usage
 from llm_client.providers.retry import with_retry
+from llm_client.providers.validation import validate_generation
 from llm_client.settings.profiles import ModelProfile
 
 # Всё, чего нет в этом списке (top_k, min_p, repeat_penalty, reasoning_effort...),
@@ -29,7 +30,7 @@ class OpenAICompatProvider:
     def chat(self, messages: list[dict],
              on_token: Callable[[str], None] | None = None,
              **overrides) -> ChatResult:
-        stream = on_token is not None and self.profile.capabilities.stream
+        stream = on_token is not None
         params = self.generation_parameters(self.profile, stream, overrides)
         params.update(model=self.profile.model, messages=messages)
         t0 = time.perf_counter()
@@ -41,16 +42,19 @@ class OpenAICompatProvider:
     @staticmethod
     def generation_parameters(p: ModelProfile, stream: bool, overrides: dict) -> dict:
         """Общий расчёт настроек для SDK и подготовки метаданных без создания клиента."""
-        if {"messages", "model", "extra_body", "stream", "stream_options"} & overrides.keys():
-            raise ValueError("Нельзя переопределять служебные поля запроса")
-        merged = {"max_tokens": p.max_output, **p.sampling, **overrides}
-        if type(merged["max_tokens"]) is not int or merged["max_tokens"] <= 0:
-            raise ValueError("max_tokens должен быть положительным целым числом")
+        p.validate()
+        if not isinstance(overrides, dict) or any(not isinstance(k, str) or not k.strip() for k in overrides):
+            raise ValueError("Переопределения должны быть словарём со строковыми ключами")
+        reserved = {"messages", "model", "extra_body", "stream", "stream_options", "max_completion_tokens"}
+        if reserved & overrides.keys():
+            raise ValueError(f"Нельзя переопределять служебные поля запроса: {sorted(reserved & overrides.keys())}")
+        merged = {"max_tokens": p.max_output, **p.extra, **p.sampling, **overrides}
+        validate_generation(p, merged, stream)
         params = {k: v for k, v in merged.items() if k in STANDARD}
-        extra = {**p.extra, **{k: v for k, v in merged.items() if k not in STANDARD}}
+        extra = {k: v for k, v in merged.items() if k not in STANDARD}
         if extra:
             params["extra_body"] = extra
-        if stream and p.capabilities.stream:
+        if stream:
             params["stream"] = True
             if p.capabilities.stream_usage:
                 params["stream_options"] = {"include_usage": True}

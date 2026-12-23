@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -20,13 +20,17 @@ from .file_policy import FilePolicy
 from .json_import import ImportResult, import_json
 from .markdown import write_answer
 from .preparation import RequestData, prepare_request, request_stats
+from .pricing import Tariff, calculate_cost, load_tariff
 from .project_loader import common_root, file_label, scan_project
-from .providers.base import ChatResult, Provider, Usage
+from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
+from .providers.retry import describe, observe_rate_limits
+from .reports import StatsFilter, StatsReport
 from .settings.profiles import ROOT, ModelProfile, load_profile
 from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import StoredAnswer
+from .usage import UsageComparison
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,8 @@ class TaskRequest:
     request_id: UUID | None = None
     project_id: UUID | str | None = None
     session_id: UUID | str | None = None
+    context: str = "default"
+    preset: str | None = None
 
 
 @dataclass
@@ -59,6 +65,24 @@ class ContextPlan:
     tokens_by_section: dict[str, int] = field(default_factory=dict)
     project_id: UUID | None = None
     session_id: UUID | None = None
+    context: str = "default"
+    preset: str | None = None
+    usable_context: int | None = None
+    max_output: int | None = None
+    parameters: dict = field(default_factory=dict, repr=False)
+    history_pairs_included: int = 0
+    history_pairs_skipped: int = 0
+    history_message_ids: tuple[UUID, ...] = ()
+    tariff: Tariff | None = None
+
+    @property
+    def remaining_tokens(self) -> int:
+        """Оценка свободного места на входе после резервирования ответа."""
+        return self.prompt_budget - self.estimated_tokens
+
+    @property
+    def history_pairs_total(self) -> int:
+        return self.history_pairs_included + self.history_pairs_skipped
 
 
 @dataclass
@@ -74,6 +98,11 @@ class TaskResult:
     request_id: UUID | None = None
     project_id: UUID | None = None
     session_id: UUID | None = None
+    cost_usd_nano: int | None = None
+
+    @property
+    def usage_comparison(self) -> UsageComparison:
+        return UsageComparison.from_usage(self.plan.estimated_tokens, self.usage)
 
 
 class LLMClient:
@@ -183,6 +212,27 @@ class LLMClient:
             raise InputError("Нет сохранённого ответа для завершённого запроса")
         return write_answer(self.base_dir / "outputs" / f"answer_{rid}.md", answer, overwrite=overwrite)
 
+    def stats(self, *, project_id: UUID | str | None = None, session_id: UUID | str | None = None,
+              provider: str | None = None, model: str | None = None, profile: str | None = None,
+              group_by: str | None = None) -> StatsReport:
+        """Сводка по журналу БД. Фиксированная привязка ограничивает отчёт одним диалогом."""
+        pid = parse_id(project_id, "project_id") if project_id is not None else None
+        sid = parse_id(session_id, "session_id") if session_id is not None else None
+        if self._execution is not None:
+            binding = self._execution.binding
+            if pid not in (None, binding.project_id) or sid not in (None, binding.session_id):
+                raise InputError("Клиент привязан к другому проекту или диалогу")
+            pid, sid = binding.project_id, binding.session_id
+        filters = StatsFilter(pid, sid, provider, model, profile, group_by)
+        with self._catalog().factory() as work:
+            if sid is not None:
+                info = work.sessions.get_info(sid)
+                if info is None or (pid is not None and info.project_id != pid):
+                    raise InputError("Диалог не найден в выбранном проекте")
+            elif pid is not None and work.projects.get(pid) is None:
+                raise InputError("Проект не найден")
+            return work.requests.stats(filters)
+
     def create_session(self, project_id: UUID | str, title: str = "Новый диалог") -> SessionInfo:
         return self._catalog().create_session(parse_id(project_id, "project_id"), title)
 
@@ -283,9 +333,13 @@ class LLMClient:
             old_files = {p: session.hashes.get(str(p)) for p in session.files}
 
         profile = load_profile(request.model, self.base_dir / 'config' / 'models.yaml',
-                               env_file=self.base_dir / '.env')
-        self._log(f'[profile] {profile.name}, model={profile.model}')
+                               env_file=self.base_dir / '.env', context=request.context,
+                               preset=request.preset)
         policy = FilePolicy(profile.api_key_env)
+        if profile.preset is not None:
+            policy.check_text(profile.preset, 'имя пресета')
+        self._log(f'[profile] {profile.name}, model={profile.model}, context={profile.context}, '
+                  f'preset={profile.preset or "—"}')
         prompt = self._read_required(self.base_dir / 'prompts' / 'analyst.md', policy)
         if request.task is None:
             path = Path(request.task_file) if request.task_file is not None else self.base_dir / 'task.md'
@@ -310,13 +364,23 @@ class LLMClient:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
             return plan
 
+        rate_limits: list[RateLimitEvent] = []
+
+        def on_limit(event: RateLimitEvent, attempts: int) -> None:
+            rate_limits.append(event)
+            host = urlsplit(profile.base_url).hostname
+            self._log(f"[retry] {describe(event, attempts)} | сервер={host} | адаптер={profile.provider} | "
+                      f"профиль={plan.profile} | модель={plan.model} | режим={plan.context} | "
+                      f"окно={plan.usable_context} | резерв={plan.max_output} | вход≈{plan.estimated_tokens}")
+
         def send() -> ChatResult:
-            return self._provider_factory(profile).chat(plan.messages)
+            with observe_rate_limits(on_limit):
+                return self._provider_factory(profile).chat(plan.messages)
 
         if isinstance(session, SessionState):
             assert execution is not None
             self._log(f'[request] UUID {request_id} | диалог {session.info.id}')
-            response = execution.execute(data, session, task, policy, send)
+            response = execution.execute(data, session, task, policy, send, rate_limits)
             if isinstance(response, RequestState):
                 return response
         else:
@@ -334,7 +398,8 @@ class LLMClient:
                 output = None
                 self._log(f'[warn] Ответ {request_id} сохранён в БД. Экспорт Markdown не выполнен.')
             return TaskResult(plan, response.content, response.finish_reason, response.usage,
-                              response.elapsed, output, None, None, request_id, plan.project_id, plan.session_id)
+                              response.elapsed, output, None, None, request_id, plan.project_id, plan.session_id,
+                              calculate_cost(response.usage, plan.tariff))
 
         session.project_root = root
         if files is not None:
@@ -411,7 +476,8 @@ class LLMClient:
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
                     snapshots: bool) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
-        data = prepare_request(profile=profile, instruction=system_prompt, task=task,
+        tariff = load_tariff(self.base_dir / 'config' / 'pricing.yaml', profile, policy)
+        data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
                                policy=policy, log=self._log)
@@ -421,35 +487,61 @@ class LLMClient:
             old = old_files.get(path)
             status = "новый" if old is None else ("изменён" if old != selected.sha256 else "")
             self._log(f'[file] {label}' + (f'  ({status})' if status else ''))
-        costs = data.metadata.tokens_by_section
-        total = sum(costs.values())
+        meta = data.metadata
+        costs = meta.tokens_by_section
         url = urlsplit(profile.base_url)
         endpoint = url._replace(netloc=url.netloc.rsplit('@', 1)[-1], query='', fragment='').geturl()
-        self._log(f'[request] {endpoint} | {profile.model} | сообщений: {len(data.messages)} | '
-                  f'файлов: {len(send)}')
-        self._log(f'[history] сообщений в запросе: {data.history_count} из {len(session.messages)}')
+        plan = ContextPlan(
+            profile.name, profile.model, endpoint, data.messages, send, sum(costs.values()),
+            meta.prompt_budget, costs, context=meta.context, preset=meta.preset,
+            usable_context=meta.usable_context, max_output=meta.max_output, parameters=data.parameters,
+            history_pairs_included=meta.history_pairs_included, history_pairs_skipped=meta.history_pairs_skipped,
+            history_message_ids=meta.message_ids, tariff=meta.tariff,
+        )
+        self._log_plan(plan)
+        return plan, data
+
+    def _log_plan(self, plan: ContextPlan) -> None:
+        self._log(f'[request] {plan.base_url} | {plan.model} | сообщений: {len(plan.messages)} | '
+                  f'файлов: {len(plan.files)}')
+        # В журнале не показываем содержимое стоп-последовательностей.
+        params = dict(plan.parameters)
+        params.update(params.pop("extra_body", {}))
+        if "stop" in params:
+            params["stop"] = "задано"
+        if "response_format" in params:
+            params["response_format"] = params["response_format"]["type"]
+        self._log('[generation] ' + ', '.join(f'{key}={value}' for key, value in sorted(params.items())))
+        self._log(f'[context] рабочий лимит {plan.usable_context:,}, резерв ответа {plan.max_output:,}, '
+                  f'бюджет входа {plan.prompt_budget:,}')
+        self._log(f'[history] пар в диалоге: {plan.history_pairs_total}, '
+                  f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped}')
+        costs = plan.tokens_by_section
         self._log(f'[budget] инструкция ≈{costs["system"]:,}, история ≈{costs["history"]:,}, '
-                  f'материалы ≈{costs["materials"]:,}, задача ≈{costs["task"]:,}; '
-                  f'итого ≈{total:,} / {profile.prompt_budget:,} токенов')
-        return ContextPlan(profile.name, profile.model, endpoint, data.messages,
-                           send, total, data.metadata.prompt_budget, costs), data
+                  f'материалы ≈{costs["materials"]:,}, задача ≈{costs["task"]:,}, '
+                  f'итого ≈{plan.estimated_tokens:,}, остаток ≈{plan.remaining_tokens:,} токенов')
 
     def _save(self, session: Session, plan: ContextPlan, task: str, res: ChatResult) -> TaskResult:
         answer, reason = res.content, res.finish_reason
         stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S_%f')
         labels = [file_label(p, session.project_root, i) for i, p in enumerate(plan.files, 1)]
+        cost = calculate_cost(res.usage, plan.tariff)
+        billing = {}
+        if plan.tariff is not None:
+            billing = dict(tariff=asdict(plan.tariff), cached_tokens=res.usage.cached, cost_usd_nano=cost)
         session.add_turn(task, labels, answer,
                          profile=plan.profile, model=plan.model,
-                         finish_reason=reason, usage=res.usage.legacy_json())
+                         finish_reason=reason, usage=res.usage.legacy_json(), **billing)
         backup = session.save(stamp)
         if backup:
             self._log(f'[backup] {backup}')
 
         out = self._export(plan, res, stamp)
-        return TaskResult(plan, answer, reason, res.usage, res.elapsed, out, session.path, backup)
+        return TaskResult(plan, answer, reason, res.usage, res.elapsed, out, session.path, backup, cost_usd_nano=cost)
 
     def _export(self, plan: ContextPlan, res: ChatResult, stamp: str) -> Path:
         out = self.base_dir / 'outputs' / f'answer_{stamp}.md'
         answer = StoredAnswer(plan.profile, plan.model, res.content, res.finish_reason,
-                              request_stats(res), len(plan.files))
+                              request_stats(res, plan.tariff), len(plan.files), plan.estimated_tokens,
+                              plan.tariff, res.usage.cached)
         return write_answer(out, answer, elapsed_seconds=res.elapsed if plan.session_id is None else None)

@@ -7,12 +7,21 @@ from typing import Callable, Protocol
 from llm_client.settings.profiles import ModelProfile
 
 
+@dataclass(frozen=True)
+class RateLimitEvent:
+    attempt: int
+    reason: str
+    retry_after: float | None
+    delay: float | None
+
+
 @dataclass
 class Usage:
     prompt: int | None = None
     completion: int | None = None
     total: int | None = None
     reasoning: int | None = None
+    cached: int | None = field(default=None, repr=False)  # часть prompt, прочитанная из кеша
 
     def legacy_json(self) -> dict[str, int]:
         """Сохранить прежнее представление статистики только для JSON формата 2."""
@@ -21,7 +30,7 @@ class Usage:
     def update_from_api(self, data) -> None:
         """Поток может уточнять отдельные счётчики. Значения не суммируются."""
         incoming = self.from_api(data)
-        for name in ("prompt", "completion", "total", "reasoning"):
+        for name in ("prompt", "completion", "total", "reasoning", "cached"):
             value = getattr(incoming, name)
             if value is not None:
                 setattr(self, name, value)
@@ -31,11 +40,15 @@ class Usage:
         def value(obj, key):
             return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
-        reasoning = value(value(u, "completion_tokens_details"), "reasoning_tokens")
+        def counter(obj, key) -> int | None:
+            count = value(obj, key)
+            return count if type(count) is int and count >= 0 else None
+
+        reasoning = counter(value(u, "completion_tokens_details"), "reasoning_tokens")
         if reasoning is None:
-            reasoning = value(u, "reasoning_tokens")
-        return cls(value(u, "prompt_tokens"), value(u, "completion_tokens"),
-                   value(u, "total_tokens"), reasoning)
+            reasoning = counter(u, "reasoning_tokens")
+        return cls(counter(u, "prompt_tokens"), counter(u, "completion_tokens"),
+                   counter(u, "total_tokens"), reasoning, counter(value(u, "prompt_tokens_details"), "cached_tokens"))
 
 
 @dataclass

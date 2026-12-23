@@ -8,7 +8,8 @@ from uuid import UUID, uuid4
 
 from .file_policy import FilePolicy
 from .preparation import RequestData, request_stats
-from .providers.base import ChatResult
+from .providers.base import ChatResult, RateLimitEvent
+from .providers.retry import RateLimitExceeded
 from .storage import UnitOfWorkFactory
 from .storage.entities import Message, Project, RequestState, RequestStatus as Status, SessionState
 
@@ -65,7 +66,8 @@ class SessionExecution:
                 response: ChatResult | None = None) -> RequestState:
         final = replace(state, status=status, finished_at=_now(), error_code=code)
         if response is not None:
-            final = replace(final, stats=request_stats(response), finish_reason=response.finish_reason)
+            final = replace(final, stats=request_stats(response, state.tariff),
+                            cached_tokens=response.usage.cached, finish_reason=response.finish_reason)
         with self.factory() as work:
             if work.requests.transition(state.status, final):
                 work.commit()
@@ -80,7 +82,7 @@ class SessionExecution:
         return current
 
     def execute(self, data: RequestData, history: SessionState, task: str, policy: FilePolicy,
-                send: Callable[[], ChatResult]) -> ChatResult | RequestState:
+                send: Callable[[], ChatResult], rate_limits: list[RateLimitEvent]) -> ChatResult | RequestState:
         request = data.request
         if request is None:
             raise ValueError("Нет подготовленного запроса")
@@ -112,9 +114,16 @@ class SessionExecution:
 
         # Включая создание провайдера и получение полного ответа, соединение не занято.
         try:
-            response = send()
+            try:
+                response = send()
+            finally:
+                if rate_limits:
+                    running = replace(running, rate_limits=tuple(rate_limits))
             if not isinstance(response.content, str):
                 raise ValueError("Провайдер не вернул текст ответа")
+        except RateLimitExceeded as exc:
+            self._finish(running, Status.FAILED, f"http_429_{exc.event.reason}")
+            raise
         except KeyboardInterrupt:
             self._finish(running, Status.INTERRUPTED)
             raise
@@ -134,7 +143,8 @@ class SessionExecution:
 
         try:
             final = replace(running, status=Status.COMPLETED, finished_at=_now(),
-                            stats=request_stats(response), finish_reason=response.finish_reason)
+                            stats=request_stats(response, running.tariff), cached_tokens=response.usage.cached,
+                            finish_reason=response.finish_reason)
             number = history.messages[-1].sequence_number + 1 if history.messages else 1
             question = Message(uuid4(), number, "user", task, pending.created_at, request.id)
             answer = Message(uuid4(), number + 1, "assistant", response.content, final.finished_at, request.id)

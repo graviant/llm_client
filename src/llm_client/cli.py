@@ -7,7 +7,7 @@ from uuid import UUID
 
 import typer
 
-from llm_client import LLMClient
+from llm_client import LLMClient, format_report
 from llm_client.run_cli import main as run_task
 from llm_client.storage.database import DEFAULT_DATABASE
 
@@ -28,6 +28,26 @@ def run(ctx: typer.Context):
     try:
         run_task(ctx.args, prog="llmc run")
     except (ValueError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("stats")
+def stats(
+    database: Path = typer.Option(DEFAULT_DATABASE, help="Существующая база SQLite"),
+    project_id: Optional[UUID] = typer.Option(None, help="UUID проекта"),
+    session_id: Optional[UUID] = typer.Option(None, help="UUID диалога"),
+    provider: Optional[str] = typer.Option(None, help="Поставщик из сохранённого тарифа"),
+    model: Optional[str] = typer.Option(None, help="Точный ID модели на сервере"),
+    profile: Optional[str] = typer.Option(None, help="Имя профиля на момент запроса"),
+    group_by: Optional[str] = typer.Option(None, help="project, session, provider, model или profile"),
+):
+    """Показать статистику всей БД или выбранных запросов без обращения к модели."""
+    try:
+        with LLMClient(database=database) as client:
+            report = client.stats(project_id=project_id, session_id=session_id, provider=provider,
+                                  model=model, profile=profile, group_by=group_by)
+        typer.echo(format_report(report))
+    except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
 
 

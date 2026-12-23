@@ -1,0 +1,11 @@
+# Дата начала применения в клиенте соответствует дате проверки цен.
+# Ставки в долларах США за миллион токенов. Для новой цены добавьте запись с новой датой.
+rates:
+  - provider: perplexity
+    base_url: https://api.perplexity.ai/orchestrator/v1
+    model: perplexity/glm-5.3-flash
+    effective_from: "2026-12-22"
+    source: https://docs.perplexity.ai/docs/orchestrator/models
+    input: "0.15"
+    cached_input: "0.03"
+    output: "0.50"

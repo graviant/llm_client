@@ -25,6 +25,18 @@ class Capabilities:
 
 
 @dataclass(frozen=True)
+class ContextMode:
+    usable_context: int
+    max_output: int
+
+
+CONTEXT_MODES = {
+    "16k": ContextMode(16_384, 8_192),
+    "32k": ContextMode(32_768, 8_192),
+}
+
+
+@dataclass(frozen=True)
 class ModelProfile:
     name: str
     provider: str
@@ -40,6 +52,11 @@ class ModelProfile:
     sampling: dict = field(default_factory=dict)  # temperature, top_p, top_k, min_p...
     extra: dict = field(default_factory=dict)     # прочее для сервера (extra_body)
     capabilities: Capabilities = field(default_factory=Capabilities)
+
+    context: str = "default"
+    preset: str | None = None
+    max_output_limit: int | None = None  # ограничение сервера для всех режимов
+    supported_parameters: tuple[str, ...] | None = None
 
     @property
     def prompt_budget(self) -> int:
@@ -70,12 +87,29 @@ class ModelProfile:
         url = urlsplit(self.base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
             raise ValueError(f"{self.name}: нужен адрес HTTP(S) без учётных данных в base_url")
+        if self.max_output_limit is not None:
+            if type(self.max_output_limit) is not int or self.max_output_limit <= 0:
+                raise ValueError(f"{self.name}: max_output_limit должен быть положительным целым")
+            if self.max_output > self.max_output_limit:
+                raise ValueError(f"{self.name}: max_output ({self.max_output}) превышает "
+                                 f"max_output_limit ({self.max_output_limit})")
+        if self.supported_parameters is not None and (
+            not isinstance(self.supported_parameters, tuple)
+            or any(not isinstance(k, str) or not k.strip() for k in self.supported_parameters)
+        ):
+            raise ValueError(f"{self.name}: supported_parameters должен быть списком имён")
+        caps = self.capabilities
+        if not isinstance(caps, Capabilities) or any(type(getattr(caps, f.name)) is not bool
+                                                    for f in fields(Capabilities)):
+            raise ValueError(f"{self.name}: проверьте логические значения capabilities")
+        if caps.stream_usage and not caps.stream:
+            raise ValueError(f"{self.name}: stream_usage требует stream: true")
         reserved = {"messages", "model", "stream", "stream_options", "max_tokens",
                     "max_completion_tokens", "extra_body"}
         for block in ("sampling", "extra"):
             params = getattr(self, block)
-            if not isinstance(params, dict):
-                raise ValueError(f"{self.name}: {block} должен быть словарём")
+            if not isinstance(params, dict) or any(not isinstance(k, str) or not k.strip() for k in params):
+                raise ValueError(f"{self.name}: {block} должен быть словарём со строковыми ключами")
             conflicts = reserved.intersection(params)
             if conflicts:
                 raise ValueError(f"{self.name}: служебные поля в {block}: {sorted(conflicts)}")
@@ -110,7 +144,8 @@ def list_profiles(path: Path = MODELS_YAML) -> tuple[str | None, list[str]]:
 
 
 def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
-                 env_file: Path | None = None) -> ModelProfile:
+                 env_file: Path | None = None, context: str = "default",
+                 preset: str | None = None) -> ModelProfile:
     load_dotenv(env_file or ROOT / ".env", override=False)
     data = _read(path)
     profiles, presets = data.get("profiles", {}), data.get("presets", {})
@@ -119,9 +154,11 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
         raise ValueError(f"Неизвестный профиль: {name}. Доступны: {list(profiles)}")
 
     raw = dict(profiles[name])
-    preset = raw.pop("preset", None)
-    if preset is not None and preset not in presets:
-        raise ValueError(f"{name}: неизвестный preset {preset}. Доступны: {list(presets)}")
+    default_preset = raw.pop("preset", None)
+    if preset is None:
+        preset = default_preset
+    if preset is not None and (not isinstance(preset, str) or preset not in presets):
+        raise ValueError(f"{name}: неизвестный preset. Доступны: {list(presets)}")
     # параметры профиля перекрывают параметры пресета
     overrides = raw.pop("sampling", {})
     if not isinstance(overrides, dict):
@@ -133,15 +170,25 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
         raise ValueError(f"{name}: проверьте названия и логические значения capabilities")
     caps = Capabilities(**flags)
     raw.setdefault("usable_context", raw.get("context_window"))
+    if isinstance(raw.get("supported_parameters"), list):
+        raw["supported_parameters"] = tuple(raw["supported_parameters"])
 
     required = {"model", "provider", "base_url", "api_key_env", "context_window", "max_output"}
     missing = required - set(raw)
     if missing:
         raise ValueError(f"{name}: отсутствуют поля {sorted(missing)}")
-    unknown = set(raw) - (_FIELDS - {"name"})
+    unknown = set(raw) - (_FIELDS - {"name", "context", "preset"})
     if unknown:  # ловит опечатки в YAML
         raise ValueError(f"{name}: неизвестные поля {sorted(unknown)}")
 
-    profile = ModelProfile(name=name, sampling=sampling, capabilities=caps, **raw)
+    if context != "default":
+        if not isinstance(context, str) or context not in CONTEXT_MODES:
+            raise ValueError(f"{name}: неизвестный режим контекста. Доступны: default, "
+                             + ", ".join(CONTEXT_MODES))
+        mode = CONTEXT_MODES[context]
+        raw.update(usable_context=mode.usable_context, max_output=mode.max_output)
+
+    profile = ModelProfile(name=name, sampling=sampling, capabilities=caps,
+                           context=context, preset=preset, **raw)
     profile.validate()
     return profile

@@ -7,6 +7,7 @@ from types import TracebackType
 from typing import Protocol
 from uuid import UUID
 
+from ..reports import StatsFilter, StatsReport
 from .entities import (
     ContextFragment, Message, PreparedRequest, Project, RequestState,
     RequestStatus, SelectedFile, SessionInfo, SessionState, StoredAnswer,
@@ -50,6 +51,8 @@ class SessionRepository(Protocol):
 
 
 class RequestRepository(Protocol):
+    def stats(self, filters: StatsFilter) -> StatsReport: ...
+
     def get(self, request_id: UUID) -> RequestState | None: ...
 
     def get_answer(self, request_id: UUID) -> StoredAnswer | None: ...

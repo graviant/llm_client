@@ -64,6 +64,97 @@ def read(env, rid):
                 u.contexts.list_fragments(rid))
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_http_429_history(env, monkeypatch, success):
+    from openai import APIStatusError
+    from llm_client.providers import retry
+
+    monkeypatch.setattr(retry.time, "sleep", Mock())
+    rid = uuid4()
+    response = SimpleNamespace(status_code=429, request=SimpleNamespace(headers={}),
+                               headers={"retry-after": "4"}, history=[], next_request=None)
+    error = APIStatusError("private-marker", response=response,
+                           body={"message": "Token rate limit exceeded, private-marker"})
+    send = Mock(side_effect=[error, ChatResult("ok", "stop")] if success else error)
+    env.chat.side_effect = lambda messages: retry.with_retry(send)
+    if success:
+        env.client.ask(request_id=rid)
+    else:
+        with pytest.raises(retry.RateLimitExceeded):
+            env.client.ask(request_id=rid)
+    session, state, _ = read(env, rid)
+    assert state.status == (S.COMPLETED if success else S.FAILED)
+    assert state.error_code == (None if success else "http_429_token_rate")
+    assert len(session.messages) == (2 if success else 0)
+    assert len(state.rate_limits) == (1 if success else 3)
+    assert state.rate_limits[0].delay == 4 and state.rate_limits[0].reason == "token_rate"
+    assert env.client.ask(request_id=rid) == state
+    assert send.call_count == (2 if success else 3)
+    with env.engine.connect() as conn:
+        meta = conn.scalar(sa.select(m.LLMRequest.plan_metadata).where(m.LLMRequest.id == rid))
+    assert meta["prompt_budget"] == 1000 and meta["http_429"][0]["retry_after"] == 4
+    logs = str(env.log.call_args_list)
+    assert "HTTP 429" in logs and "режим=default" in logs and "вход≈" in logs
+    assert "сервер=example.invalid" in logs and "резерв=200" in logs
+    assert "private-marker" not in str(meta) + logs + str(state)
+
+
+def test_unsupported_generation_does_not_register_request(env, config):
+    config.write_text(config.read_text("utf-8").replace("preset: code", "preset: code\n    supported_parameters: []"),
+                      encoding="utf-8")
+    rid = uuid4()
+    with pytest.raises(ValueError, match="temperature"):
+        env.client.ask(request_id=rid)
+    env.provider.assert_not_called()
+    assert read(env, rid) == (SessionState(env.info), None, [])
+
+
+def test_context_switch_preserves_dialog(env, config):
+    config.write_text(config.read_text("utf-8").replace("context_window: 1500", "context_window: 32768"),
+                      encoding="utf-8")
+    first = env.client.ask("x" * 9000, context="32k", files=[env.source])
+    before, _, _ = read(env, first.request_id)
+    large, small, again = [
+        env.client.ask("Дальше", context=mode, preset="code", dry_run=True)
+        for mode in ("32k", "16k", "32k")
+    ]
+    assert large == again and large.prompt_budget == 24576
+    assert large.history_message_ids == tuple(m.id for m in before.messages)
+    assert small.history_message_ids == ()
+    assert (large.history_pairs_included, large.history_pairs_skipped) == (1, 0)
+    assert (small.history_pairs_included, small.history_pairs_skipped) == (0, 1)
+    assert large.estimated_tokens - small.estimated_tokens == large.tokens_by_section["history"]
+    with env.engine.connect() as conn:
+        assert conn.scalar(sa.select(sa.func.count()).select_from(m.LLMRequest)) == 1
+    assert large.files == small.files == [env.source]
+    assert large.session_id == small.session_id == env.info.id
+    assert large.messages[1:3] == [{"role": m.role, "content": m.content} for m in before.messages]
+    assert small.messages == large.messages[:1] + large.messages[3:]
+    assert read(env, first.request_id)[0] == before
+    env.chat.assert_called_once()
+    second = env.client.ask("Дальше", context="16k", preset="code")
+    assert second.plan == small
+    assert len(read(env, second.request_id)[0].messages) == 4
+    with env.engine.connect() as conn:
+        meta = conn.scalar(sa.select(m.LLMRequest.plan_metadata).where(m.LLMRequest.id == second.request_id))
+        assert (meta["context"], meta["preset"], meta["usable_context"], meta["max_output"]) == (
+            "16k", "code", 16384, 8192)
+        assert meta["message_ids"] == []
+        assert meta["history_pairs_included"] == 0 and meta["history_pairs_skipped"] == 1
+    third = env.client.ask("Продолжить", context="32k", preset="code")
+    assert third.plan.history_pairs_included == 2
+    assert third.plan.history_message_ids[:2] == large.history_message_ids
+    assert env.chat.call_count == 3
+    env.engine.dispose()
+    with LLMClient(env.base, provider_factory=env.provider, uow_factory=env.factory,
+                   stored_session=env.binding) as reopened:
+        current = reopened.ask("Проверка", context="32k", dry_run=True)
+        assert current.history_pairs_included == current.history_pairs_total == 3
+        assert current.history_message_ids[:4] == third.plan.history_message_ids
+        assert current.files == large.files and current.session_id == large.session_id
+    assert read(env, third.request_id)[0].messages[:2] == before.messages
+
+
 def test_preview_validation_and_no_json_fallback(env):
     rid = uuid4()
     plan = env.client.ask(files=[env.source], request_id=rid, dry_run=True)
@@ -212,6 +303,114 @@ def test_export_error_after_commit(env, monkeypatch):
 def blob_count(env):
     with env.engine.connect() as conn:
         return conn.scalar(sa.select(sa.func.count()).select_from(m.ContextBlob))
+
+
+@pytest.mark.parametrize("usage", [Usage(8, 4, 12, 3), Usage(prompt=0), Usage(total=10), Usage()])
+def test_comparison_replay_and_export(env, usage, capsys):
+    from llm_client.run_cli import main
+
+    env.chat.return_value = ChatResult("Ответ", "stop", usage)
+    result = env.client.ask()
+    report = result.usage_comparison
+    original = result.output_path.read_bytes()
+    result.output_path.unlink()
+    env.engine.dispose()
+    with LLMClient(env.base, database=env.engine.url.database, provider_factory=env.provider,
+                   stored_session=env.binding) as reopened:
+        state = main(["--request-id", str(result.request_id)], client=reopened)
+        assert state.usage_comparison == report
+        assert report.summary() in capsys.readouterr().out
+        assert reopened.export_answer(result.request_id).read_bytes() == original
+    env.chat.assert_called_once()
+
+
+@pytest.mark.parametrize("configured, usage, expected", [
+    (False, Usage(10, 4, cached=0), None),
+    (True, Usage(10, 4, cached=0), 0),
+    (True, Usage(10, 4), None),
+    (True, Usage(10, 4, cached=5), 100),
+    (True, Usage(), None),
+])
+def test_sqlite_zero_or_unknown_cost(env, config, configured, usage, expected):
+    if configured:
+        config.with_name("pricing.yaml").write_text("""rates:
+  - provider: example
+    model: test-cloud
+    base_url: https://example.invalid/v1
+    effective_from: 2025-01-01
+    source: local
+    input: 0
+    cached_input: 0.02
+    output: 0
+""", encoding="utf-8")
+    env.chat.return_value = ChatResult("Ответ", "stop", usage)
+    result = env.client.ask()
+    replay = env.client.ask(request_id=result.request_id)
+    assert replay.cost_usd_nano == result.cost_usd_nano == expected
+    assert replay.cached_tokens == usage.cached
+    assert (replay.tariff is not None) == configured
+    with env.engine.connect() as conn:
+        assert conn.scalar(sa.select(m.LLMRequest.cost_usd_nano)) == expected
+    env.chat.assert_called_once()
+
+
+def test_tariff_snapshot_and_replay(env, config, capsys):
+    from llm_client.run_cli import main
+
+    path = config.with_name("pricing.yaml")
+    rates = """rates:
+  - provider: example
+    model: test-cloud
+    base_url: https://example.invalid/v1
+    effective_from: 2025-01-01
+    source: https://example.invalid/rates
+    input: "0.15"
+    cached_input: "0.03"
+    output: "0.50"
+"""
+    path.write_text(rates, encoding="utf-8")
+    rid = uuid4()
+
+    def send(messages):
+        assert read(env, rid)[1].tariff.input == "0.15"
+        path.write_text(rates.replace("0.15", "0.25"), encoding="utf-8")
+        return ChatResult("Ответ", "stop", Usage(100, 10, 110, 9, 40))
+
+    env.chat.side_effect = send
+    result = env.client.ask(request_id=rid)
+    assert result.cost_usd_nano == 15200
+    original = result.output_path.read_bytes()
+    assert "0.000015200 USD" in original.decode("utf-8")
+    assert "https://example.invalid/rates" in original.decode("utf-8")
+    result.output_path.unlink()
+    assert env.client.ask().cost_usd_nano == 21200
+    path.unlink()
+    env.engine.dispose()
+    with LLMClient(env.base, database=env.engine.url.database, provider_factory=env.provider,
+                   stored_session=env.binding) as reopened:
+        state = main(["--request-id", str(rid)], client=reopened)
+        assert state.tariff == result.plan.tariff and state.cached_tokens == 40
+        assert state.stats.cost_usd_nano == state.cost_usd_nano == 15200
+        assert "[cost] 0.000015200 USD" in capsys.readouterr().out
+        report = reopened.stats(group_by="provider")
+        assert len(report.groups) == 1 and report.groups[0].key == "example"
+        assert report.total.completed == 2 and report.total.cost_usd_nano == 36400
+        assert report.total.total_tokens == 220 and report.total.reasoning_tokens == 18
+        assert reopened.export_answer(rid).read_bytes() == original
+    assert env.chat.call_count == 2
+
+
+def test_old_request_missing_sections(env):
+    result = env.client.ask()
+    with env.engine.begin() as conn:
+        conn.execute(sa.update(m.LLMRequest).where(m.LLMRequest.id == result.request_id)
+                     .values(plan_metadata={"revision": 0}))
+    report = env.client.ask(request_id=result.request_id).usage_comparison
+    assert report.status == "complete" and report.delta_tokens is None
+    result.output_path.unlink()
+    text = env.client.export_answer(result.request_id).read_text("utf-8")
+    assert "оценка —, факт 10, отклонение —" in text
+    env.chat.assert_called_once()
 
 
 def test_metadata_only_and_missing_usage(env):
@@ -444,3 +643,111 @@ def test_interrupted_provider(env):
     assert env.client.ask(request_id=rid).status == S.INTERRUPTED
     assert not read(env, rid)[0].messages
     env.chat.assert_called_once()
+
+
+def test_acceptance_context_and_recipient(env, config):
+    """На одной ревизии сравниваем планы, затем проверяем каждый записанный ход."""
+    data = config.read_text("utf-8").replace("context_window: 1500", "context_window: 32768")
+    data = data.replace("context_window: 600", "context_window: 32768")
+    data = data.replace("presets:", "presets:\n  analysis: {temperature: 0.4, top_p: 0.95}")
+    config.write_text(data, "utf-8")
+    ask = env.client.ask
+    for letter in "abc":
+        seed = ask(letter * 3300, context="32k", files=[env.source])
+    before = read(env, seed.request_id)[0]
+    ids = tuple(m.id for m in before.messages)
+    modes = ("32k", "16k", "32k")
+    large, small, again = [
+        ask("Дальше", model="cloud", context=mode, preset="code", dry_run=True)
+        for mode in modes
+    ]
+    assert large == again and large.history_message_ids == ids
+    assert small.history_message_ids == ids[-4:]
+    assert (small.history_pairs_included, small.history_pairs_skipped) == (2, 1)
+    analysis, local = [
+        ask("Дальше", model=model, context="32k", preset="analysis", dry_run=True)
+        for model in ("cloud", "local")
+    ]
+    assert analysis.parameters == {**large.parameters, "top_p": 0.95}
+    assert local.parameters == {**analysis.parameters, "temperature": 0.4}
+    assert large.model == analysis.model == "test-cloud" and local.model == "test-local"
+    assert large.messages == analysis.messages == local.messages
+    for plan in (large, small, again, analysis, local):
+        assert plan.session_id == env.info.id and plan.files == [env.source]
+    assert read(env, seed.request_id)[0] == before
+    assert env.client.stats().total.requests == env.chat.call_count == 3
+
+    for mode, preset, model in [
+        ("32k", "code", "cloud"),
+        ("16k", "code", "cloud"),
+        ("32k", "code", "cloud"),
+        ("32k", "analysis", "cloud"),
+        ("32k", "analysis", "local"),
+    ]:
+        options = dict(model=model, context=mode, preset=preset)
+        preview = ask("Дальше", dry_run=True, **options)
+        result = ask("Дальше", **options)
+        assert result.plan == preview
+        assert env.provider.call_args.args[0].model == preview.model
+        env.chat.assert_called_with(preview.messages)
+        assert preview.session_id == env.info.id and preview.files == [env.source]
+        assert preview.history_message_ids == (ids[2:] if mode == "16k" else ids)
+        saved = read(env, result.request_id)[0]
+        assert saved.messages[:-2] == before.messages
+        assert [m.content for m in saved.messages[-2:]] == ["Дальше", "Ответ"]
+        before = saved
+        ids = tuple(m.id for m in saved.messages)
+
+    env.engine.dispose()
+    with LLMClient(env.base, database=env.engine.url.database, provider_factory=env.provider,
+                   stored_session=env.binding) as reopened:
+        current = reopened.ask("Итог", context="32k", dry_run=True)
+        assert current.history_message_ids == ids and len(ids) == 16
+        assert current.files == [env.source] and current.session_id == env.info.id
+        report = reopened.stats(group_by="model")
+        assert {row.key: row.completed for row in report.groups} == {"test-cloud": 7, "test-local": 1}
+    assert env.chat.call_count == 8
+
+
+def test_acceptance_incompatible_mode(env):
+    initial = env.client.ask(files=[env.source])
+    before = read(env, initial.request_id)[0]
+    env.provider.reset_mock()
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="context_window"):
+            env.client.ask("Дальше", model="local", context="32k", dry_run=dry_run)
+    env.provider.assert_not_called()
+    assert env.client.stats().total.requests == 1
+    assert read(env, initial.request_id)[0] == before
+
+
+def test_acceptance_mixed_costs(env, config):
+    path = config.with_name("pricing.yaml")
+    rates = """rates:
+  - provider: example
+    model: test-cloud
+    base_url: https://example.invalid/v1
+    effective_from: 2025-01-01
+    source: local
+    input: 0
+    output: 0
+"""
+    path.write_text(rates, "utf-8")
+    full = Usage(10, 4, 14, 2)
+    env.chat.side_effect = [
+        ChatResult("Ответ", "stop", usage) for usage in (full, Usage(prompt=7), Usage(), full)
+    ]
+    results = [env.client.ask("Тест", model=name) for name in ("cloud", "cloud", "cloud", "local")]
+    assert [r.cost_usd_nano for r in results] == [0, None, None, None]
+    path.write_text(rates.replace("input: 0", "input: 1"), "utf-8")
+    env.engine.dispose()
+    with LLMClient(env.base, database=env.engine.url.database, provider_factory=env.provider,
+                   stored_session=env.binding) as reopened:
+        report = reopened.stats(group_by="model")
+        total = report.total
+        assert (total.complete, total.partial, total.missing, total.missing_percent) == (2, 1, 1, 25)
+        assert (total.total_tokens, total.reasoning_tokens) == (28, 4)
+        assert (total.cost_known, total.cost_unknown, total.cost_coverage_percent) == (1, 3, 25)
+        assert {r.key: r.cost_usd_nano for r in report.groups} == {"test-cloud": 0, "test-local": None}
+        assert reopened.ask(request_id=results[0].request_id).cost_usd_nano == 0
+    assert env.chat.call_count == 4

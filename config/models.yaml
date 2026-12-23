@@ -10,14 +10,15 @@ profiles:
     model: "perplexity/glm-5.3-flash"   # проверить имя по /models
     base_url: "https://api.perplexity.ai/orchestrator/v1"
     api_key_env: PERPLEXITY_API_KEY
-    context_window: 250000
+    context_window: 1000000
     usable_context: 120000
     max_output: 64000
+    max_output_limit: 131072
     tokenizer_safety: 1.35
     reasoning_field: reasoning_content
     timeout: 300
     preset: analysis
-    capabilities: {stream: true, reasoning: true}
+    capabilities: {stream: true, stream_usage: true, reasoning: true, json_schema: true}
 
   local-100b-int4:
     provider: openai_compat
@@ -32,3 +33,20 @@ profiles:
     preset: code
     sampling: {top_k: 40, min_p: 0.05, repeat_penalty: 1.1}
     capabilities: {stream: true}
+
+  gemini-flash:
+    provider: openai_compat
+    model: "gemini-3.5-flash-lite"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+    api_key_env: GEMINI_API_KEY
+    context_window: 1048576
+    usable_context: 160000
+    max_output: 32000
+    max_output_limit: 65536
+    tokenizer_safety: 1.35
+    timeout: 300
+    capabilities:
+      stream: true
+      stream_usage: false
+      reasoning: true
+      json_schema: false

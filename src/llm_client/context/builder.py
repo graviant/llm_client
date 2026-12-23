@@ -16,13 +16,7 @@ def build_messages(*, instruction: str, history: list[Message], materials: str,
                    merge_user_messages: bool = False) -> PreparedMessages:
     """Резервируем обязательные части и только затем отбираем историю."""
     # При импорте CLI словарь tiktoken не требуется.
-    from ..context_manager import estimate_tokens, trim_history
-
-    if len(history) % 2 or any(
-        item["role"] != ("user" if i % 2 == 0 else "assistant")
-        for i, item in enumerate(history)
-    ):
-        raise ValueError("Нарушен порядок сообщений истории. Ожидаются пары user/assistant.")
+    from ..context_manager import estimate_tokens, select_history_pairs
 
     system = {"role": "system", "content": instruction}
     question = {"role": "user", "content": task}
@@ -44,20 +38,19 @@ def build_messages(*, instruction: str, history: list[Message], materials: str,
     if required > budget:
         raise ValueError(
             f"Инструкция, материалы и задача ≈{required:,} токенов > бюджета {budget:,}. "
-            f"Превышение ≈{required - budget:,} токенов. Уменьшите набор файлов или текст задачи."
+            f"Превышение ≈{required - budget:,} токенов. "
+            f"Инструкция ≈{system_cost:,}, материалы ≈{data_cost:,}, задача ≈{task_cost:,}. "
+            "История не учитывалась. Уменьшите обязательную часть запроса."
         )
 
-    # trim_history сам учитывает последнее сообщение. Отдельный блок материалов
-    # не входит в историю и не может исчезнуть при её сокращении.
-    reserved = system_cost + (data_cost if data else 0)
-    selected = trim_history([system, *history, question], budget - reserved, safety)[1:-1]
+    selected, history_cost = select_history_pairs(history, budget - required, safety)
     messages = [system, *selected]
     if data:
         messages.append({"role": "user", "content": data})
     messages.append(question)
     tokens = {
         "system": system_cost,
-        "history": sum(estimate_tokens(m["content"], safety) for m in selected),
+        "history": history_cost,
         "materials": data_cost,
         "task": task_cost,
     }

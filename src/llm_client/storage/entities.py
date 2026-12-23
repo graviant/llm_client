@@ -7,6 +7,10 @@ from enum import Enum
 from typing import Literal
 from uuid import UUID
 
+from ..pricing import Tariff
+from ..providers.base import RateLimitEvent, Usage
+from ..usage import UsageComparison
+
 
 class RequestStatus(str, Enum):
     PENDING = "PENDING"
@@ -91,6 +95,13 @@ class PlanMetadata:
     tokenizer_safety: float
     tokens_by_section: dict[str, int]
     merge_user_messages: bool
+    context: str = "default"
+    preset: str | None = None
+    usable_context: int | None = None
+    max_output: int | None = None
+    history_pairs_included: int = 0
+    history_pairs_skipped: int = 0
+    tariff: Tariff | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +129,9 @@ class RequestStats:
     elapsed_ms: int | None = None
     cost_usd_nano: int | None = None
 
+    def usage(self) -> Usage:
+        return Usage(self.prompt_tokens, self.completion_tokens, self.total_tokens, self.reasoning_tokens)
+
 
 @dataclass(frozen=True)
 class StoredAnswer:
@@ -129,6 +143,9 @@ class StoredAnswer:
     finish_reason: str | None
     stats: RequestStats
     file_count: int
+    estimated_prompt_tokens: int | None = None
+    tariff: Tariff | None = None
+    cached_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,3 +159,15 @@ class RequestState:
     finish_reason: str | None = None
     error_code: str | None = None
     stats: RequestStats = field(default_factory=RequestStats)
+    rate_limits: tuple[RateLimitEvent, ...] = ()
+    estimated_prompt_tokens: int | None = None
+    tariff: Tariff | None = None
+    cached_tokens: int | None = None
+
+    @property
+    def cost_usd_nano(self) -> int | None:
+        return self.stats.cost_usd_nano
+
+    @property
+    def usage_comparison(self) -> UsageComparison:
+        return UsageComparison.from_usage(self.estimated_prompt_tokens, self.stats.usage())

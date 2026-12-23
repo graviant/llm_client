@@ -12,9 +12,13 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from ..file_policy import FilePolicy
+from ..pricing import Tariff
+from ..reports import StatsFilter, StatsReport
+from ..usage import estimated_input
 from . import entities as e
 from . import models as m
 from .entities import RequestStatus as Status
+from .reporting import query_stats
 
 
 class StorageConflict(RuntimeError):
@@ -213,11 +217,17 @@ def _insert_if(db, table, values, condition):
 
 
 class SQLRequestRepository(_Repository):
+    def stats(self, filters: StatsFilter) -> StatsReport:
+        return query_stats(self.db, filters)
+
     def get_answer(self, request_id: UUID) -> e.StoredAnswer | None:
         req, msg, ctx = m.LLMRequest, m.Message, m.RequestContext
         files = sa.select(sa.func.count(sa.distinct(ctx.relative_path))).where(
             ctx.request_id == request_id).scalar_subquery()
         stmt = sa.select(req.profile_name, req.model_name, msg.content, req.finish_reason,
+                         req.plan_metadata["tokens_by_section"].label("sections"),
+                         req.plan_metadata["tariff"].label("tariff"),
+                         req.plan_metadata["cached_tokens"].label("cached_tokens"),
                          *(getattr(req, f.name) for f in fields(e.RequestStats)),
                          files.label("file_count")).join_from(req, msg, msg.request_id == req.id).where(
             req.id == request_id, req.status == Status.COMPLETED.value,
@@ -226,7 +236,8 @@ class SQLRequestRepository(_Repository):
         if row is None:
             return None
         return e.StoredAnswer(row.profile_name, row.model_name, row.content, row.finish_reason,
-                              _entity(e.RequestStats, row), row.file_count)
+                              _entity(e.RequestStats, row), row.file_count, estimated_input(row.sections),
+                              Tariff(**row.tariff) if row.tariff else None, row.cached_tokens)
 
     def get(self, request_id: UUID) -> e.RequestState | None:
         row = self.db.get(m.LLMRequest, request_id)
@@ -234,7 +245,11 @@ class SQLRequestRepository(_Repository):
             return None
         return e.RequestState(row.id, row.session_id, Status(row.status), row.created_at,
                               row.started_at, row.finished_at, row.finish_reason, row.error_code,
-                              _entity(e.RequestStats, row))
+                              _entity(e.RequestStats, row),
+                              tuple(e.RateLimitEvent(**item) for item in row.plan_metadata.get("http_429", ())),
+                              estimated_input(row.plan_metadata.get("tokens_by_section")),
+                              Tariff(**row.plan_metadata["tariff"]) if row.plan_metadata.get("tariff") else None,
+                              row.plan_metadata.get("cached_tokens"))
 
     def reserve(self, request: e.PreparedRequest, created_at: datetime) -> tuple[e.RequestState, bool]:
         _check_parameters(request.parameters)
@@ -273,6 +288,17 @@ class SQLRequestRepository(_Repository):
             changes.update(finished_at=state.finished_at or m.utc_now(),
                            finish_reason=state.finish_reason, error_code=state.error_code,
                            **asdict(state.stats))
+            if state.rate_limits or state.cached_tokens is not None:
+                metadata = self.db.scalar(sa.select(m.LLMRequest.plan_metadata).where(
+                    m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id))
+                if metadata is None:
+                    return False
+                updated_metadata = dict(metadata)
+                if state.rate_limits:
+                    updated_metadata["http_429"] = [asdict(item) for item in state.rate_limits]
+                if state.cached_tokens is not None:
+                    updated_metadata["cached_tokens"] = state.cached_tokens
+                changes["plan_metadata"] = updated_metadata
         stmt = sa.update(m.LLMRequest).where(
             m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id,
             m.LLMRequest.status == expected.value).values(**changes)

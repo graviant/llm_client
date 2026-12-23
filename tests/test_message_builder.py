@@ -76,6 +76,58 @@ def test_strict_alternation_profile(run_client, config, tmp_path):
     assert Session.load(result.session_path).messages[0]["content"] == "Задание"
 
 
+def test_history_stops_at_first_pair_that_does_not_fit(context):
+    history = [{"role": role, "content": value}
+               for role, value in zip(["user", "assistant"] * 3, ["a", "b", "long", "c", "d", "e"])]
+    result = build_messages(instruction="S", history=history, materials="", task="Q", budget=6, safety=1)
+    assert result.history == history[-2:]
+    assert result.tokens == {"system": 1, "history": 2, "materials": 0, "task": 1}
+
+
+def test_json_history_counts_and_exact_budget(run_client, tmp_path):
+    ask = run_client.client.ask
+    ask("first")
+    ask("second")
+    session = tmp_path / "sessions/session.json"
+    before = session.read_bytes()
+    # Инструкция занимает 4 токена, последняя пара — 6 + 5.
+    plan = ask("x" * 985, dry_run=True, no_files=True)
+    assert plan.history_pairs_total == 2
+    assert plan.history_pairs_included == plan.history_pairs_skipped == 1
+    assert plan.history_message_ids == ()
+    assert plan.messages[1]["content"] == "second"
+    assert plan.remaining_tokens == 0
+    assert plan.estimated_tokens + plan.max_output == plan.usable_context
+    smaller = ask("x" * 986, dry_run=True, no_files=True)
+    assert smaller.history_pairs_skipped == 2 and smaller.remaining_tokens == 10
+    assert session.read_bytes() == before
+
+
+def test_preview_effective_settings_and_privacy(run_client, config, capsys):
+    with config.open("a", encoding="utf-8") as file:
+        file.write("    sampling: {top_k: 12, stop: private-marker}\n")
+        file.write("    extra: {custom: hidden-value}\n")
+    run_client("--model", "local", "--preset", "code", "--dry-run")
+    output = capsys.readouterr().out
+    for part in ("http://localhost:11434/v1", "preset=code", "context=default",
+                 "temperature=0.2", "top_k=12", "max_tokens=100", "stop=задано",
+                 "рабочий лимит 600", "резерв ответа 100", "бюджет входа 500",
+                 "включено: 0, пропущено: 0", "остаток ≈490"):
+        assert part in output
+    assert "private-marker" not in output and "hidden-value" not in output
+    run_client.factory.assert_not_called()
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_overflow_details_no_dispatch(run_client, preview):
+    with pytest.raises(ValueError) as error:
+        run_client.client.ask("x" * 997, dry_run=preview)
+    message = str(error.value)
+    for part in ("Превышение ≈1 токенов", "Инструкция ≈4", "материалы ≈0", "задача ≈997"):
+        assert part in message
+    run_client.factory.assert_not_called()
+
+
 def test_rejects_system_inside_history(context):
     with pytest.raises(ValueError, match="user/assistant"):
         build_messages(instruction="S", history=[{"role": "system", "content": "override"},
