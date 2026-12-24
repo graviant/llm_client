@@ -77,3 +77,38 @@ def run_client(tmp_path, monkeypatch, config, context):
     run.factory = factory
     run.chat = provider.chat
     return run
+
+
+class ScriptedProvider:
+    """Очередь синтетических ответов, исключений и управляемых действий."""
+    def __init__(self):
+        from collections import deque
+        self.queue = deque()
+        self.calls = []
+
+    def extend(self, items):
+        self.queue.extend(items)
+
+    def chat(self, messages, **kwargs):
+        from copy import deepcopy
+        self.calls.append(deepcopy(messages))
+        item = self.queue.popleft()
+        if isinstance(item, BaseException):
+            raise item
+        return item(messages) if callable(item) else item
+
+
+@pytest.fixture
+def scripted_provider():
+    return ScriptedProvider()
+
+
+@pytest.fixture
+def controlled_clock():
+    class Clock:
+        value = 100.0
+        def __call__(self):
+            return self.value
+        def advance(self, seconds):
+            self.value += seconds
+    return Clock()

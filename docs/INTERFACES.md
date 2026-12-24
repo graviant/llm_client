@@ -236,3 +236,71 @@ again = client.ask(task, prompt=None, **options)
 ## Проверки готовности
 
 Один и тот же проект, профиль, набор файлов и ревизия сессии дают одинаковые сообщения и параметры через Python, CLI и HTTP с подставным провайдером. Дополнительно проверить изменение файла после просмотра, повторную отправку UUID, обрыв SSE, запрет доступа к другому проекту и отсутствие внешних соединений в локальном режиме.
+
+## Локальный индекс 0.6.0
+
+После миграции 0003 (или head) в отдельной БД и регистрации проекта:
+
+```powershell
+llmc index --project-id PID --database <файл>
+llmc index --project-id PID --database <файл> --force
+llmc index-files --project-id PID --database <файл>
+```
+
+```python
+from llm_client import CodeIndex
+with CodeIndex(database) as index:
+    report = index.refresh(project_id)
+    current = index.entries(project_id)
+```
+
+Обновление по хешу и версии парсера, без сети. `entries` выдаёт только разрешённые актуальные версии, не текст файла. Синтаксическая ошибка Python не блокирует другие исходники; у Markdown/SQL/VBA остаются координаты. Полнотекстовый и семантический поиск не реализованы.
+
+## Цепочки 0.6.1
+
+`workflows/<имя>.yaml` задаёт имя и список шагов: `name`, `prompt`, `task`, необязательные `depends_on`, `inputs` (по умолчанию результаты всех зависимостей). Один профиль модели выбирается независимо от инструкций. Пример [development.yaml](../workflows/development.yaml). Циклы, неизвестные шаги и ошибочный YAML отклоняются до отправки.
+
+```powershell
+llmc workflow run development --project-id PID --database <файл> --dry-run
+llmc workflow run development --project-id PID --database <файл> --model <профиль> --file src/example.py --max-requests 6 --max-seconds 600
+llmc workflow status RUN_ID --database <файл>
+llmc workflow cancel RUN_ID --database <файл>
+llmc workflow resume RUN_ID --database <файл>
+```
+
+Без `--dry-run` выполняется реальная отправка согласно выбранному профилю; внешние/платные вызовы согласовываются отдельно. Предпросмотр показывает известную часть бюджета и верхние пределы; ещё не полученные ответы зависимостей обозначаются именами, а не вымышленным текстом. `--task <файл>` задаёт исходную задачу, `--file` повторяется для разрешённых файлов проекта. Без файлов материалы не отправляются. Результаты зависимостей передаются как данные user, не как новая системная инструкция.
+
+```python
+from llm_client import WorkflowRunner, WorkflowSpec, WorkflowLimits
+with WorkflowRunner(database, base_dir=project_of_client) as runner:
+    spec = WorkflowSpec.load(runner.base_dir, "development")
+    limits = WorkflowLimits(max_requests=6, max_seconds=600)
+    plans = runner.preview(spec, project_id, original_task, files=["src/example.py"], limits=limits)
+    # runner.start(spec, project_id, original_task, files=["src/example.py"], limits=limits)
+```
+
+В каждом запросе пересчитывается бюджет. `--max-tokens` проверяет консервативную верхнюю границу (физическое окно выбранного профиля плюс резерв ответа), `--max-cost-usd-nano` — сумму по известному токенному тарифу без скидки кеша; при неизвестной цене/неописанных известных дополнительных платежах отправка блокируется. `--max-seconds` проверяется до dispatch и ограничивает timeout адаптера целым числом секунд; это не гарантия прерывания уже выполняющегося запроса на сервере. Паузы и восстановление входят в срок; при его истечении новых отправок нет. Для цепочек физическая попытка 429 одна, обычный режим сохраняет политику повторов. Неизвестные затраты учитываются по зарезервированной верхней границе; статистика не придумывается.
+
+Повтор `--run-id UUID` того же сценария показывает существующий результат. При подтверждённой остановке старого исполнителя используйте `workflow resume RUN_ID --recover-stopped`. Неизвестный исход не повторяется автоматически: `--retry-unknown` явно разрешает новую попытку с новым UUID. Не используйте `--recover-stopped`, пока прежний процесс может отправлять запрос. Отмена не отзывает уже отправленный вызов, но запрещает следующие. Исходные материалы, системные инструкции и модель сверяются при каждом шаге.
+
+## Независимое ревью 0.6.2
+
+```powershell
+llmc review --project-id PID --database <файл> --task task.md --candidate solution.md --criterion "Проверить корректность" --max-corrections 1
+```
+
+Команда выполняет модельные обращения; по умолчанию печатает статусы, число исправлений и UUID цепочек без текста кандидата. `--show-candidate` явно показывает итоговый текст. Выбор модели, контекста, пресета, материалов и лимитов аналогичен цепочке.
+
+```python
+from llm_client import ReviewRunner, WorkflowRunner, WorkflowLimits, ToolCheck
+with WorkflowRunner(database, base_dir=project_of_client) as runner:
+    result = ReviewRunner(runner).run(
+        project_id, task, ["Критерий 1"], candidate, max_corrections=1,
+        limits=WorkflowLimits(max_requests=3))
+```
+
+Каждая проверка — изолированный диалог `reviewer`, исправление — изолированный диалог `analyst` той же модели. Строгий ответ: объект JSON с `candidate_sha256`, `verdict` (approved/rejected), `violations` и `recommendations` (списки строк). Несовпадающий хеш, пустой, оборванный или неверный ответ оставляет результат UNVERIFIED. Допустимое отклонение может запустить исправление, затем повторное ревью текущего варианта; прежние замечания не передаются в повторную проверку.
+
+`result.model_status` (APPROVED/REJECTED/UNVERIFIED) не равен `result.tool_status` (PASSED/FAILED/NOT_RUN/UNAVAILABLE). Если вызывающая сторона располагает результатом реально выполненных внешних инструментальных проверок, она может передать `tool_check=ToolCheck(sha256_кандидата, "PASSED")`; при изменении кандидата прежний результат считается устаревшим. По умолчанию NOT_RUN, даже при одобрении модели. Предложенный код клиент не исполняет.
+
+Перед отправкой цепочки инструкция повторно проверяется по свежим правилам доступа и SHA-256; изменение, удаление или отзыв доступа даёт FAILED (`prompt_changed`) без новой отправки. Для независимого ревью `max_seconds` охватывает всю процедуру, включая подготовку первого запроса, исправление и повторное ревью: остаток пересчитывается перед каждой отправкой, истечение срока даёт `time_limit`. Лимит не гарантирует принудительного прерывания уже выполняющегося запроса на стороне провайдера.

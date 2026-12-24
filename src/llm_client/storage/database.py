@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, sessionmaker
 DEFAULT_DATABASE = Path(__file__).resolve().parents[3] / "data" / "llm_client.sqlite3"
 
 
-def create_sqlite_engine(path: str | Path = DEFAULT_DATABASE) -> Engine:
+def create_sqlite_engine(path: str | Path = DEFAULT_DATABASE, *, immediate: bool = False) -> Engine:
     database = Path(path).resolve()
     database.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(URL.create("sqlite", database=str(database)), hide_parameters=True)
@@ -22,7 +22,7 @@ def create_sqlite_engine(path: str | Path = DEFAULT_DATABASE) -> Engine:
 
     @event.listens_for(engine, "begin")
     def begin(connection):
-        connection.exec_driver_sql("BEGIN")
+        connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
     return engine
 

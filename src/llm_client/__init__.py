@@ -6,7 +6,12 @@ from .pricing import Tariff, calculate_cost, format_cost
 from .reports import StatsReport, StatsRow, format_report
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo
 from .usage import UsageComparison
+from .code_index import CodeIndex
+from .workflow_spec import WorkflowSpec, WorkflowStepSpec
+from .workflow import WorkflowRunner, WorkflowLimits, WorkflowResult
+from .review import ReviewRunner, ReviewResult, ReviewVerdict, ToolCheck
 
 __all__ = ["LLMClient", "TaskRequest", "ContextPlan", "TaskResult", "UsageComparison", "InputError",
            "StoredSession", "RequestState", "RequestStatus", "Project", "SessionInfo", "ImportResult",
-           "Tariff", "calculate_cost", "format_cost", "StatsReport", "StatsRow", "format_report"]
+           "Tariff", "calculate_cost", "format_cost", "StatsReport", "StatsRow", "format_report", "CodeIndex", "WorkflowSpec", "WorkflowStepSpec",
+           "WorkflowRunner", "WorkflowLimits", "WorkflowResult", "ReviewRunner", "ReviewResult", "ReviewVerdict", "ToolCheck"]

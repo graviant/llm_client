@@ -82,8 +82,26 @@ def describe(event: RateLimitEvent, attempts: int) -> str:
             f"Retry-After: {after} | {action}")
 
 
+_attempt_limit: ContextVar[int | None] = ContextVar("retry_attempt_limit", default=None)
+
+
+@contextmanager
+def limit_retries(attempts: int):
+    """Ограничение попыток только текущего вызова цепочки."""
+    if type(attempts) is not int or attempts < 1:
+        raise ValueError("Лимит попыток должен быть положительным")
+    token = _attempt_limit.set(attempts)
+    try:
+        yield
+    finally:
+        _attempt_limit.reset(token)
+
+
 def with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 2.0,
                log: Callable[[str], None] = print) -> T:
+    cap = _attempt_limit.get()
+    if cap is not None:
+        attempts = min(attempts, cap)
     for i in range(1, attempts + 1):
         try:
             return fn()

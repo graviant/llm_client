@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -53,6 +53,7 @@ class TaskRequest:
     context: str = "default"
     preset: str | None = None
     prompt: str | None = None
+    include_history: bool = True
 
 
 @dataclass
@@ -79,6 +80,8 @@ class ContextPlan:
     prompt_name: str = "analyst"
     instruction_sha256: str = ""
     instruction_tokens: int = 0
+    context_window: int | None = None
+    source_hashes: tuple[str, ...] = ()
 
     @property
     def remaining_tokens(self) -> int:
@@ -310,7 +313,10 @@ class LLMClient:
         """Краткая форма run(TaskRequest(...)). При dry_run=True возвращает план."""
         return self.run(TaskRequest(task=task, **options))
 
-    def run(self, request: TaskRequest) -> TaskResult | ContextPlan | RequestState:
+    def run(self, request: TaskRequest, *, before_send: Callable[[ContextPlan], float | None] | None = None,
+            send_guard: Callable[[], float | None] | None = None) -> TaskResult | ContextPlan | RequestState:
+        if type(request.include_history) is not bool:
+            raise InputError("include_history должен быть логическим значением")
         if request.no_files and (request.project is not None or request.files or request.add):
             raise InputError('--no-files нельзя совмещать с --project, --files и --add')
         if request.task is not None and request.task_file is not None:
@@ -364,7 +370,7 @@ class LLMClient:
         else:
             files, root = self._select_files(request, list(old_files), root, policy, execution is not None)
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
-                                      old_files, request_id, snapshots, prompt_name)
+                                      old_files, request_id, snapshots, prompt_name, request.include_history)
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
             if not (request.new_session and request.dry_run):
@@ -372,6 +378,11 @@ class LLMClient:
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
             return plan
+
+        if before_send is not None:
+            timeout = before_send(plan)
+            if timeout is not None:
+                profile = replace(profile, timeout=min(profile.timeout, max(1, int(timeout))))
 
         rate_limits: list[RateLimitEvent] = []
 
@@ -383,8 +394,13 @@ class LLMClient:
                       f"окно={plan.usable_context} | резерв={plan.max_output} | вход≈{plan.estimated_tokens}")
 
         def send() -> ChatResult:
+            actual_profile = profile
+            if send_guard is not None:
+                remaining = send_guard()
+                if remaining is not None:
+                    actual_profile = replace(profile, timeout=min(profile.timeout, max(1, int(remaining))))
             with observe_rate_limits(on_limit):
-                return self._provider_factory(profile).chat(plan.messages)
+                return self._provider_factory(actual_profile).chat(plan.messages)
 
         if isinstance(session, SessionState):
             assert execution is not None
@@ -483,13 +499,13 @@ class LLMClient:
     def _build_plan(self, profile: ModelProfile, system_prompt: str, task: str,
                     session: Session | SessionState, send: list[Path] | None, policy: FilePolicy,
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
-                    snapshots: bool, prompt_name: str) -> tuple[ContextPlan, RequestData]:
+                    snapshots: bool, prompt_name: str, include_history: bool) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
         tariff = load_tariff(self.base_dir / 'config' / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
-                               policy=policy, log=self._log, prompt_name=prompt_name)
+                               policy=policy, log=self._log, prompt_name=prompt_name, include_history=include_history)
         send = send or []
         for index, (path, selected) in enumerate(zip(send, data.selected_files or (), strict=True), 1):
             label = file_label(path, root, index)
@@ -507,7 +523,8 @@ class LLMClient:
             history_pairs_included=meta.history_pairs_included, history_pairs_skipped=meta.history_pairs_skipped,
             history_message_ids=meta.message_ids, tariff=meta.tariff,
             prompt_name=prompt_name, instruction_sha256=meta.instruction_sha256,
-            instruction_tokens=costs["system"],
+            instruction_tokens=costs["system"], context_window=profile.context_window,
+            source_hashes=tuple(item.sha256 for item in data.selected_files or ()),
         )
         self._log_plan(plan)
         return plan, data

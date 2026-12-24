@@ -19,6 +19,8 @@ projects = typer.Typer(help="Проекты SQLite", no_args_is_help=True)
 sessions = typer.Typer(help="Диалоги SQLite", no_args_is_help=True)
 app.add_typer(projects, name="projects")
 app.add_typer(sessions, name="sessions")
+workflow = typer.Typer(help="Последовательные сценарии", no_args_is_help=True)
+app.add_typer(workflow, name="workflow")
 
 
 @app.command("run", add_help_option=False,
@@ -28,6 +30,139 @@ def run(ctx: typer.Context):
     try:
         run_task(ctx.args, prog="llmc run")
     except (ValueError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+def _show_workflow(result):
+    typer.echo(f"{result.id} {result.status} calls={result.sent_requests} tokens={result.total_tokens} cost_nano={result.cost_usd_nano}")
+    if result.error_code:
+        typer.echo(result.error_code)
+    for step in result.steps:
+        typer.echo(f"  {step.name} {step.status} {step.request_id or '-'}")
+
+
+@workflow.command("run")
+def workflow_run(name: str, project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
+                 task_file: Optional[Path] = typer.Option(None, "--task"),
+                 files: list[Path] = typer.Option([], "--file"), model: Optional[str] = None,
+                 context: str = "default", preset: Optional[str] = None,
+                 run_id: Optional[UUID] = None, dry_run: bool = typer.Option(False, "--dry-run"),
+                 max_requests: int = 128, max_tokens: Optional[int] = None, max_seconds: int = 3600,
+                 max_cost_usd_nano: Optional[int] = None):
+    """Выбрать YAML-сценарий по имени и выполнить либо просмотреть."""
+    from llm_client.workflow import WorkflowRunner, WorkflowLimits
+    from llm_client.workflow_spec import WorkflowSpec
+    from llm_client.file_policy import FilePolicy
+    try:
+        with WorkflowRunner(database) as runner:
+            spec = WorkflowSpec.load(runner.base_dir, name)
+            task = FilePolicy().require(task_file if task_file is not None else runner.base_dir / "task.md").read_text("utf-8-sig")
+            kwargs = dict(files=files, model=model, context=context, preset=preset,
+                          limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
+            if dry_run:
+                for plan in runner.preview(spec, project_id, task, **kwargs):
+                    typer.echo(f"{plan.name} prompt={plan.prompt} inputs={','.join(plan.pending_inputs) or '-'} "
+                               f"known_tokens={plan.estimated_known_tokens} upper_tokens={plan.upper_tokens} "
+                               f"upper_cost_nano={plan.upper_cost_usd_nano}")
+            else:
+                _show_workflow(runner.start(spec, project_id, task, run_id=run_id, **kwargs))
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@workflow.command("status")
+def workflow_status(run_id: UUID, database: Path = DEFAULT_DATABASE):
+    """Проверить состояние цепочки без отправки."""
+    from llm_client.workflow import WorkflowRunner
+    try:
+        with WorkflowRunner(database) as runner:
+            _show_workflow(runner.status(run_id))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@workflow.command("cancel")
+def workflow_cancel(run_id: UUID, database: Path = DEFAULT_DATABASE):
+    """Остановить последующие шаги (текущий запрос не отзывается)."""
+    from llm_client.workflow import WorkflowRunner
+    try:
+        with WorkflowRunner(database) as runner:
+            _show_workflow(runner.cancel(run_id))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@workflow.command("resume")
+def workflow_resume(run_id: UUID, database: Path = DEFAULT_DATABASE,
+                    recover_stopped: bool = typer.Option(False, "--recover-stopped",
+                        help="Подтверждаю, что прежний исполнитель остановлен"),
+                    retry_unknown: bool = typer.Option(False, "--retry-unknown",
+                        help="Явно разрешаю новую попытку с неизвестным прошлым исходом")):
+    """Продолжить с незавершённого шага."""
+    from llm_client.workflow import WorkflowRunner
+    try:
+        with WorkflowRunner(database) as runner:
+            _show_workflow(runner.resume(run_id, recover_stopped=recover_stopped, retry_unknown=retry_unknown))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("review")
+def independent_review(project_id: UUID = typer.Option(...), candidate: Path = typer.Option(...),
+                       task_file: Path = typer.Option(..., "--task"), criteria: list[str] = typer.Option(..., "--criterion"),
+                       database: Path = DEFAULT_DATABASE, files: list[Path] = typer.Option([], "--file"),
+                       model: Optional[str] = None, context: str = "default", preset: Optional[str] = None,
+                       max_corrections: int = 1, max_requests: int = 128, max_tokens: Optional[int] = None,
+                       max_seconds: int = 3600, max_cost_usd_nano: Optional[int] = None,
+                       show_candidate: bool = typer.Option(False, "--show-candidate")):
+    """Независимое модельное ревью с ограниченным исправлением, без исполнения кода."""
+    from llm_client.workflow import WorkflowRunner, WorkflowLimits
+    from llm_client.review import ReviewRunner
+    from llm_client.file_policy import FilePolicy
+    try:
+        policy = FilePolicy()
+        task = policy.require(task_file).read_text("utf-8-sig")
+        text = policy.require(candidate).read_text("utf-8-sig")
+        with WorkflowRunner(database) as runner:
+            result = ReviewRunner(runner).run(project_id, task, criteria, text, files=files,
+                model=model, context=context, preset=preset, max_corrections=max_corrections,
+                limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
+        typer.echo(f"model={result.model_status} tools={result.tool_status} verified={result.verified} "
+                   f"corrections={result.corrections} calls={result.sent_requests}")
+        if result.error_code:
+            typer.echo(result.error_code)
+        for rid in result.workflow_ids:
+            typer.echo(str(rid))
+        if show_candidate:
+            typer.echo(result.candidate)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("index")
+def update_index(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
+                 force: bool = typer.Option(False, "--force")):
+    """Обновить локальный AST-индекс зарегистрированного проекта."""
+    from llm_client.code_index import CodeIndex
+    try:
+        with CodeIndex(database) as index:
+            result = index.refresh(project_id, force=force)
+        typer.echo(f"parsed={result.parsed} unchanged={result.unchanged} removed={result.removed} syntax_errors={result.syntax_errors}")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("index-files")
+def index_files(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE):
+    """Показать актуальные файлы и символы без исходного текста."""
+    from llm_client.code_index import CodeIndex
+    try:
+        with CodeIndex(database) as index:
+            for entry in index.entries(project_id):
+                typer.echo(f"{entry.path} {entry.sha256} {entry.status}")
+                for symbol in entry.symbols:
+                    typer.echo(f"  {symbol.name} {symbol.start_line}-{symbol.end_line}")
+    except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
 
 

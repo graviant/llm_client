@@ -73,7 +73,7 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                     root: Path | None, policy: FilePolicy, request_id: UUID | None = None,
                     snapshot_enabled: bool = False, stream: bool = False,
                     overrides: dict | None = None, tariff: Tariff | None = None, log=print,
-                    prompt_name: str | None = None) -> RequestData:
+                    prompt_name: str | None = None, include_history: bool = True) -> RequestData:
     """None вместо списка файлов сохраняет выбор сессии. JSON-история не имеет UUID."""
     params = generation_parameters(profile, stream, {} if overrides is None else overrides)
     budget = profile.usable_context - params["max_tokens"]
@@ -113,7 +113,7 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
             ))
 
     prepared = build_messages(
-        instruction=instruction, history=transport, materials=render_materials(chunks) if chunks else "",
+        instruction=instruction, history=transport if include_history else [], materials=render_materials(chunks) if chunks else "",
         task=task, budget=budget, safety=profile.tokenizer_safety,
         merge_user_messages=profile.capabilities.merge_user_messages,
     )

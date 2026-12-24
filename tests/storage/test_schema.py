@@ -35,14 +35,15 @@ def engine(config):
 def test_upgrade_check_downgrade(engine, config):
     command.upgrade(config, "head")
     command.check(config)
-    expected = {"projects", "sessions", "llm_requests", "messages", "context_blobs", "request_contexts"}
+    expected = {"projects", "sessions", "llm_requests", "messages", "context_blobs", "request_contexts",
+                "project_files", "file_versions", "code_symbols", "dependencies", "workflow_runs", "workflow_steps", "workflow_attempts"}
     assert set(sa.inspect(engine).get_table_names()) == expected | {"alembic_version"}
     command.downgrade(config, "base")
     assert sa.inspect(engine).get_table_names() == ["alembic_version"]
     command.upgrade(config, "head")
     with engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0002"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0004"
 
 
 def test_foreign_keys_every_connection(engine):

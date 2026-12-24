@@ -160,3 +160,100 @@ class RequestContext(Record, Base):
     char_count: Mapped[int]
     estimated_tokens: Mapped[int]
     blob_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("context_blobs.id"), index=True)
+
+
+class ProjectFile(Record, Base):
+    __tablename__ = "project_files"
+    __table_args__ = (sa.UniqueConstraint("project_id", "relative_path"),)
+
+    project_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("projects.id"))
+    relative_path: Mapped[str]
+
+
+class FileVersion(Record, Base):
+    __tablename__ = "file_versions"
+    __table_args__ = (
+        sa.Index("uq_file_versions_current", "file_id", unique=True,
+                 sqlite_where=sa.text("is_current = 1"), postgresql_where=sa.text("is_current")),
+        sa.CheckConstraint("status IN ('python','text','syntax_error')", name="ck_file_version_status"),
+    )
+    file_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("project_files.id", ondelete="CASCADE"), index=True)
+    sha256: Mapped[str] = mapped_column(sa.String(64))
+    encoding: Mapped[str]
+    parser_version: Mapped[str]
+    status: Mapped[str]
+    is_current: Mapped[bool]
+    ranges: Mapped[list] = mapped_column(json_type)
+    blob_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("context_blobs.id"), index=True)
+
+
+class CodeSymbol(Record, Base):
+    __tablename__ = "code_symbols"
+    __table_args__ = (sa.CheckConstraint("start_line >= 1 AND end_line >= start_line", name="ck_symbol_range"),)
+    version_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("file_versions.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str]
+    kind: Mapped[str]
+    signature: Mapped[str] = mapped_column(sa.Text)
+    decorators: Mapped[list] = mapped_column(json_type)
+    start_line: Mapped[int]
+    end_line: Mapped[int]
+
+
+class Dependency(Record, Base):
+    __tablename__ = "dependencies"
+    version_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("file_versions.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str]
+    source: Mapped[str]
+    target: Mapped[str]
+    line: Mapped[int]
+    target_path: Mapped[str | None]
+    uncertain: Mapped[bool]
+
+
+class WorkflowRun(Record, Base):
+    __tablename__ = "workflow_runs"
+    __table_args__ = (
+        sa.CheckConstraint("status IN ('READY','RUNNING','COMPLETED','FAILED','CANCELLED','UNKNOWN','LIMIT')",
+                           name="ck_workflow_status"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("projects.id"), index=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("sessions.id"), index=True, unique=True)
+    definition: Mapped[dict] = mapped_column(json_type)
+    status: Mapped[str]
+    owner: Mapped[uuid.UUID | None]
+    cancel_requested: Mapped[bool]
+    started_clock: Mapped[float] = mapped_column(sa.Float)
+    error_code: Mapped[str | None]
+
+
+class WorkflowStep(Record, Base):
+    __tablename__ = "workflow_steps"
+    __table_args__ = (
+        sa.UniqueConstraint("run_id", "position"), sa.UniqueConstraint("run_id", "name"),
+        sa.CheckConstraint("status IN ('READY','RUNNING','COMPLETED','FAILED','CANCELLED','UNKNOWN','LIMIT')",
+                           name="ck_workflow_step_status"),
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("workflow_runs.id", ondelete="CASCADE"))
+    position: Mapped[int]
+    name: Mapped[str]
+    status: Mapped[str]
+    inputs: Mapped[list] = mapped_column(json_type)
+    result_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("llm_requests.id"), index=True)
+
+
+class WorkflowAttempt(Record, Base):
+    __tablename__ = "workflow_attempts"
+    __table_args__ = (
+        sa.UniqueConstraint("step_id", "position"),
+        sa.CheckConstraint("status IN ('READY','RUNNING','COMPLETED','FAILED','UNKNOWN','NOT_SENT')",
+                           name="ck_workflow_attempt_status"),
+    )
+    step_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("workflow_steps.id", ondelete="CASCADE"))
+    position: Mapped[int]
+    status: Mapped[str]
+    sent: Mapped[bool]
+    upper_tokens: Mapped[int | None] = mapped_column(sa.BigInteger)
+    upper_cost: Mapped[int | None] = mapped_column(sa.BigInteger)
+    actual_tokens: Mapped[int | None] = mapped_column(sa.BigInteger)
+    actual_cost: Mapped[int | None] = mapped_column(sa.BigInteger)
+    error_code: Mapped[str | None]
