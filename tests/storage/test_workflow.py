@@ -427,3 +427,58 @@ def test_prompt_access_revoked_during_last_read(env, monkeypatch):
     result = runner.start(spec(1), pid, "original")
     assert result.status == "FAILED" and result.error_code == "prompt_changed"
     assert result.sent_requests == 0 and not provider.calls
+
+
+@pytest.mark.parametrize("size,window,output", [
+    ("small", 32_768, 8_192),
+    ("medium", 131_072, 16_384),
+    ("large", 262_144, 32_768),
+    ("xl", 524_288, 65_536),
+    ("full", 1_048_576, 65_536),
+])
+def test_helium_workflow(env, monkeypatch, size, window, output):
+    """Проверяем штатную цепочку и параметры адаптера без сети и реального ключа."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from llm_client.providers import openai_compat
+
+    runner, pid, _, _, clock = env
+    repo = Path(__file__).resolve().parents[2]
+    base = runner.base_dir
+    (base / "config/models.yaml").write_bytes((repo / "config/models.yaml").read_bytes())
+    spec_dev = WorkflowSpec.load(repo, "development")
+    name = f"helium-{size}"
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+    sdk = Mock()
+    monkeypatch.setattr(openai_compat, "OpenAI", sdk)
+    create = sdk.return_value.chat.completions.create
+    choice = SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")
+    create.return_value = SimpleNamespace(choices=[choice], usage={"total_tokens": 14})
+    upper = 1_048_576 + output
+    with WorkflowRunner(runner.database, base_dir=base, clock=clock) as client:
+        opts = dict(model=name, files=["file.py"])
+        preview = client.preview(spec_dev, pid, "test", **opts)
+        assert len(preview) == 6 and all(step.upper_tokens == upper for step in preview)
+        blocked = client.start(spec_dev, pid, "test", **opts,
+                               limits=WorkflowLimits(max_tokens=upper - 1))
+        assert blocked.error_code == "token_limit" and blocked.sent_requests == 0
+        sdk.assert_not_called()
+        result = client.start(spec_dev, pid, "test", **opts,
+                              limits=WorkflowLimits(max_tokens=upper + 5 * 14))
+        assert result.status == "COMPLETED" and result.sent_requests == 6
+        assert result.total_tokens == 84 and create.call_count == 6
+        for call in sdk.call_args_list:
+            assert call.kwargs["base_url"].rstrip("/") == "https://generativelanguage.googleapis.com/v1beta/openai"
+            assert call.kwargs["api_key"] == "offline-placeholder"
+        for call in create.call_args_list:
+            assert call.kwargs["model"] == "gemini-helium"
+            assert call.kwargs["max_tokens"] == output
+        with client.factory() as db:
+            for step in result.steps:
+                request = db.get(m.LLMRequest, step.request_id)
+                assert request.profile_name == name
+                assert request.model_name == "gemini-helium"
+                meta = request.plan_metadata
+                assert meta["usable_context"] == window and meta["max_output"] == output
+                assert meta["prompt_budget"] == window - output

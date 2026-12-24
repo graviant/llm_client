@@ -50,3 +50,38 @@ profiles:
       stream_usage: false
       reasoning: true
       json_schema: false
+
+  # Gemini Helium. Все профили используют один ключ и одно окно модели.
+  # Рабочее окно включает резерв ответа. Выбор размера через --model.
+  helium-small: &helium
+    provider: openai_compat
+    model: gemini-helium
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    api_key_env: GEMINI_API_KEY
+    context_window: 1048576
+    usable_context: 32768
+    max_output: 8192
+    max_output_limit: 65536
+    tokenizer_safety: 1.35
+    timeout: 300
+    capabilities: {stream: true, stream_usage: false, reasoning: true, json_schema: false}
+
+  helium-medium:
+    <<: *helium
+    usable_context: 131072
+    max_output: 16384
+
+  helium-large:
+    <<: *helium
+    usable_context: 262144
+    max_output: 32768
+
+  helium-xl:
+    <<: *helium
+    usable_context: 524288
+    max_output: 65536
+
+  helium-full:
+    <<: *helium
+    usable_context: 1048576
+    max_output: 65536

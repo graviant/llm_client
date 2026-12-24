@@ -258,6 +258,29 @@ with CodeIndex(database) as index:
 
 ## Цепочки 0.6.1
 
+<a id="helium-workflow"></a>
+
+### Gemini Helium в WorkflowRunner
+
+Выберите один из [пяти профилей](../readme.md#профили-gemini-helium) для всей цепочки. В PowerShell задайте `$projectId` и `$database` для зарегистрированного проекта и его SQLite с миграциями. Пути `--file` отсчитываются от корня зарегистрированного проекта.
+
+```powershell
+llmc workflow run development --project-id $projectId --database $database --model helium-medium --file src/example.py --max-requests 6 --dry-run
+```
+
+В Python передайте `model="helium-medium"` в `runner.preview(...)` и `runner.start(...)`. В предпросмотре `known_tokens` оценивает известные входы. Для проверки `--max-tokens` перед каждой отправкой клиент прибавляет к уже учтённому расходу `upper_tokens` следующего шага. Это полное окно модели 1 048 576 плюс резерв ответа, даже если рабочее окно меньше.
+
+| Профиль при `context="default"` | Верхняя граница на один шаг |
+|---|---:|
+| `helium-small` | 1 056 768 |
+| `helium-medium` | 1 064 960 |
+| `helium-large` | 1 081 344 |
+| `helium-xl`, `helium-full` | 1 114 112 |
+
+Например, при `--max-tokens 131072` профиль `helium-medium` остановится с `token_limit` до первой отправки. Для ограничения числа обращений используйте `--max-requests`. В поставляемом `config/pricing.yaml` тарифа Helium нет. При явном денежном лимите неизвестная цена блокирует отправку.
+
+### Общие параметры сценария
+
 `workflows/<имя>.yaml` задаёт имя и список шагов: `name`, `prompt`, `task`, необязательные `depends_on`, `inputs` (по умолчанию результаты всех зависимостей). Один профиль модели выбирается независимо от инструкций. Пример [development.yaml](../workflows/development.yaml). Циклы, неизвестные шаги и ошибочный YAML отклоняются до отправки.
 
 ```powershell
