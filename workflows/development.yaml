@@ -1,0 +1,25 @@
+name: development
+steps:
+  - name: plan
+    prompt: analyst
+    task: Разработай план решения задачи и критерии приёмки.
+  - name: implement
+    prompt: analyst
+    task: Подготовь вариант реализации по плану (не исполняй код).
+    depends_on: [plan]
+  - name: review
+    prompt: reviewer
+    task: Проверь предложенное решение и перечисли дефекты.
+    depends_on: [implement]
+  - name: fix
+    prompt: analyst
+    task: Исправь вариант решения с учётом замечаний.
+    depends_on: [implement, review]
+  - name: recheck
+    prompt: reviewer
+    task: Проверь обновлённый вариант по исходным критериям.
+    depends_on: [fix]
+  - name: summary
+    prompt: analyst
+    task: Составь итоговый отчёт; не утверждай прохождение реальных тестов без результатов.
+    depends_on: [fix, recheck]
