@@ -9,7 +9,8 @@ from uuid import UUID
 from .context.builder import build_messages
 from .file_policy import FilePolicy
 from .project_loader import common_root, file_label, read_source, render_materials, split_source
-from .pricing import Tariff, calculate_cost
+from .pricing import Tariff, calculate_cost_details, usage_for_tariff
+from .usage import usage_record
 from .providers.base import ChatResult
 from .providers.registry import generation_parameters
 from .settings.profiles import ModelProfile
@@ -145,7 +146,11 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
 
 def request_stats(result: ChatResult, tariff: Tariff | None = None) -> RequestStats:
     """Токены рассуждений уже могут входить в completion и total."""
-    usage = result.usage
-    return RequestStats(prompt_tokens=usage.prompt, completion_tokens=usage.completion,
-                        reasoning_tokens=usage.reasoning, total_tokens=usage.total,
-                        elapsed_ms=round(result.elapsed * 1000), cost_usd_nano=calculate_cost(usage, tariff))
+    usage = usage_for_tariff(result.usage, tariff)
+    cost = calculate_cost_details(usage, tariff)
+    details = usage_record(usage, cost.reason)
+    counts = details["counts"]
+    return RequestStats(prompt_tokens=counts["prompt"], completion_tokens=counts["completion"],
+                        reasoning_tokens=counts["reasoning"], total_tokens=counts["total"],
+                        elapsed_ms=round(result.elapsed * 1000), cost_usd_nano=cost.nano,
+                        usage_details=details)

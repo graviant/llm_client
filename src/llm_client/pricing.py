@@ -13,6 +13,7 @@ import yaml
 from .file_policy import FilePolicy
 from .providers.base import Usage
 from .settings.profiles import ModelProfile
+from .usage import account_usage
 
 
 class _RateLoader(yaml.BaseLoader):
@@ -38,6 +39,8 @@ class Tariff:
     cached_input: str | None = None
     unit: str = "usd_per_1m_tokens"
     rounding: str = ROUND_HALF_UP
+    tool_input: str | None = None
+    tier: str | None = None
 
     def __post_init__(self) -> None:
         if self.unit != "usd_per_1m_tokens" or self.rounding != ROUND_HALF_UP:
@@ -55,6 +58,10 @@ class Tariff:
         rates = (self.input, self.output)
         if self.cached_input is not None:
             rates += (self.cached_input,)
+        if self.tool_input is not None:
+            rates += (self.tool_input,)
+        if self.tier is not None and not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.tier):
+            raise ValueError("Некорректный уровень тарифа")
         for rate in rates:
             if not isinstance(rate, str) or not re.fullmatch(r"[0-9]{1,18}(?:\.[0-9]{1,18})?", rate):
                 raise ValueError("Ставка должна быть неотрицательным десятичным числом")
@@ -87,13 +94,13 @@ def load_tariff(path: Path, profile: ModelProfile, policy: FilePolicy,
                 raise ValueError
             tariff = Tariff(**row)
             effective = date.fromisoformat(tariff.effective_from)
-            key = endpoint, tariff.model, effective
+            key = endpoint, tariff.model, tariff.tier, effective
             if key in seen:
                 raise ValueError
             seen.add(key)
         except (KeyError, TypeError, ValueError):
             raise ValueError(f"Проверьте запись тарифа №{index} в pricing.yaml и отсутствие дублей") from None
-        if endpoint != profile.base_url.rstrip("/") or tariff.model != profile.model or effective > today:
+        if endpoint != profile.base_url.rstrip("/") or tariff.model != profile.model or tariff.tier != profile.tariff_tier or effective > today:
             continue
         if selected is None or effective > date.fromisoformat(selected.effective_from):
             selected = tariff
@@ -103,26 +110,57 @@ def load_tariff(path: Path, profile: ModelProfile, policy: FilePolicy,
     return selected
 
 
-def calculate_cost(usage: Usage, tariff: Tariff | None) -> int | None:
-    """Платим за весь ответ один раз. Кеш входит в число входных токенов."""
-    prompt, output, cached = usage.prompt, usage.completion, usage.cached
-    if tariff is None or prompt is None or output is None:
-        return None
-    if any(type(n) is not int or not 0 <= n < 2**63 for n in (prompt, output, cached) if n is not None):
-        return None
+@dataclass(frozen=True)
+class CostCalculation:
+    nano: int | None
+    reason: str | None = None
+
+
+def usage_for_tariff(usage: Usage, tariff: Tariff | None) -> Usage:
+    # Публичный расчёт может получить тариф без профиля и сетевого адреса.
+    if tariff is None:
+        return usage
+    return usage.for_endpoint(usage.adapter, tariff.model, "", tariff_provider=tariff.provider)
+
+
+def calculate_cost_details(usage: Usage, tariff: Tariff | None) -> CostCalculation:
+    if tariff is None:
+        return CostCalculation(None, "unknown_tariff")
+    usage = usage_for_tariff(usage, tariff)
+    accounting = account_usage(usage)
+    if accounting.inconsistent:
+        return CostCalculation(None, "inconsistent_usage")
+    if accounting.unattributed:
+        return CostCalculation(None, "unattributed_tokens")
+    prompt, output, cached, tool = usage.prompt, accounting.output, usage.cached, usage.tool_tokens
+    # Ноль, вычисленный из полного неотрицательного итога, не равен нулю от API.
+    if accounting.unattributed == 0 and output is None and usage.completion is not None:
+        output = usage.completion
+    if accounting.unattributed == 0 and tool is None:
+        tool = 0
+    if prompt is None or output is None or accounting.total is None or accounting.unattributed is None:
+        return CostCalculation(None, "incomplete_usage")
+    if tool is None:
+        return CostCalculation(None, "incomplete_usage")
+    if tool and tariff.tool_input is None:
+        return CostCalculation(None, "unknown_tool_rate")
     regular = Decimal(tariff.input)
     discounted = Decimal(tariff.cached_input) if tariff.cached_input is not None else regular
     if cached is None:
         if prompt and discounted != regular:
-            return None
+            return CostCalculation(None, "unknown_cache")
         cached = 0
     if cached > prompt:
-        return None
-    # До 19 цифр у счётчика, до 36 у ставки. Округление только после суммирования.
+        return CostCalculation(None, "inconsistent_usage")
     with localcontext(Context(prec=64, rounding=ROUND_HALF_UP)):
-        amount = (prompt - cached) * regular + cached * discounted + output * Decimal(tariff.output)
+        amount = ((prompt - cached) * regular + cached * discounted + output * Decimal(tariff.output)
+                  + tool * Decimal(tariff.tool_input or "0"))
         nano = int((amount * 1000).to_integral_value(rounding=ROUND_HALF_UP))
-    return nano if nano < 2**63 else None
+    return CostCalculation(nano) if nano < 2**63 else CostCalculation(None, "cost_overflow")
+
+
+def calculate_cost(usage: Usage, tariff: Tariff | None) -> int | None:
+    return calculate_cost_details(usage, tariff).nano
 
 
 def format_cost(nano: int | None) -> str:
@@ -130,3 +168,9 @@ def format_cost(nano: int | None) -> str:
         return "нет данных"
     dollars, fraction = divmod(nano, 1_000_000_000)
     return f"{dollars}.{fraction:09d} USD"
+
+
+_COST_REASONS = {'unknown_tariff': 'тариф не выбран или неизвестен', 'inconsistent_usage': 'противоречивые счётчики', 'unattributed_tokens': 'есть токены без категории', 'incomplete_usage': 'неполная статистика', 'unknown_tool_rate': 'неизвестна ставка инструментов', 'unknown_cache': 'неизвестны токены кеша', 'cost_overflow': 'стоимость выходит за допустимую границу'}
+
+def format_cost_reason(code: str | None) -> str:
+    return _COST_REASONS.get(code, code or "")

@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from .pricing import format_cost
+from .pricing import format_cost, format_cost_reason
 from .storage.entities import StoredAnswer
 from .usage import UsageComparison
 
@@ -19,6 +19,8 @@ def write_answer(path: Path, answer: StoredAnswer, *, overwrite: bool = False,
         elapsed_seconds = stats.elapsed_ms / 1000
     elapsed = "нет данных" if elapsed_seconds is None else f"{elapsed_seconds:.1f} c"
     billing = f"Стоимость: {format_cost(stats.cost_usd_nano)}\n"
+    if stats.usage_details and stats.usage_details.get("cost_reason"):
+        billing += f"Причина отсутствия стоимости: {format_cost_reason(stats.usage_details['cost_reason'])}\n"
     if answer.tariff is not None:
         rate = answer.tariff
         cached = answer.cached_tokens if answer.cached_tokens is not None else "—"

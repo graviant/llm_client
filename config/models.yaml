@@ -85,3 +85,30 @@ profiles:
     <<: *helium
     usable_context: 1048576
     max_output: 65536
+
+  # Нативный транспорт выбирается явно; существующие OpenAI-совместимые профили сохранены.
+  helium-native-small: &helium_native
+    <<: *helium
+    provider: gemini_native
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    capabilities: {stream: true, stream_usage: true, reasoning: true, json_schema: true}
+
+  helium-native-medium:
+    <<: *helium_native
+    usable_context: 131072
+    max_output: 16384
+
+  helium-native-large:
+    <<: *helium_native
+    usable_context: 262144
+    max_output: 32768
+
+  helium-native-xl:
+    <<: *helium_native
+    usable_context: 524288
+    max_output: 65536
+
+  helium-native-full:
+    <<: *helium_native
+    usable_context: 1048576
+    max_output: 65536

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import ntpath
 from dataclasses import asdict, fields
 from datetime import datetime
@@ -216,6 +217,14 @@ def _insert_if(db, table, values, condition):
     return db.execute(stmt).rowcount == 1
 
 
+_STATS_COLUMNS = tuple(f.name for f in fields(e.RequestStats) if f.name not in {"usage_details", "cached_tokens"})
+
+
+def _request_stats(row, details, cached):
+    return e.RequestStats(**{name: getattr(row, name) for name in _STATS_COLUMNS},
+                          usage_details=details, cached_tokens=cached)
+
+
 class SQLRequestRepository(_Repository):
     def stats(self, filters: StatsFilter) -> StatsReport:
         return query_stats(self.db, filters)
@@ -228,7 +237,8 @@ class SQLRequestRepository(_Repository):
                          req.plan_metadata["tokens_by_section"].label("sections"),
                          req.plan_metadata["tariff"].label("tariff"),
                          req.plan_metadata["cached_tokens"].label("cached_tokens"),
-                         *(getattr(req, f.name) for f in fields(e.RequestStats)),
+                         req.plan_metadata["usage_details"].label("usage_details"),
+                         *(getattr(req, name) for name in _STATS_COLUMNS),
                          files.label("file_count")).join_from(req, msg, msg.request_id == req.id).where(
             req.id == request_id, req.status == Status.COMPLETED.value,
             msg.session_id == req.session_id, msg.role == "assistant")
@@ -236,7 +246,7 @@ class SQLRequestRepository(_Repository):
         if row is None:
             return None
         return e.StoredAnswer(row.profile_name, row.model_name, row.content, row.finish_reason,
-                              _entity(e.RequestStats, row), row.file_count, estimated_input(row.sections),
+                              _request_stats(row, row.usage_details, row.cached_tokens), row.file_count, estimated_input(row.sections),
                               Tariff(**row.tariff) if row.tariff else None, row.cached_tokens)
 
     def get(self, request_id: UUID) -> e.RequestState | None:
@@ -245,7 +255,7 @@ class SQLRequestRepository(_Repository):
             return None
         return e.RequestState(row.id, row.session_id, Status(row.status), row.created_at,
                               row.started_at, row.finished_at, row.finish_reason, row.error_code,
-                              _entity(e.RequestStats, row),
+                              _request_stats(row, row.plan_metadata.get("usage_details"), row.plan_metadata.get("cached_tokens")),
                               tuple(e.RateLimitEvent(**item) for item in row.plan_metadata.get("http_429", ())),
                               estimated_input(row.plan_metadata.get("tokens_by_section")),
                               Tariff(**row.plan_metadata["tariff"]) if row.plan_metadata.get("tariff") else None,
@@ -287,18 +297,17 @@ class SQLRequestRepository(_Repository):
         else:
             changes.update(finished_at=state.finished_at or m.utc_now(),
                            finish_reason=state.finish_reason, error_code=state.error_code,
-                           **asdict(state.stats))
-            if state.rate_limits or state.cached_tokens is not None:
-                metadata = self.db.scalar(sa.select(m.LLMRequest.plan_metadata).where(
-                    m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id))
-                if metadata is None:
-                    return False
-                updated_metadata = dict(metadata)
-                if state.rate_limits:
-                    updated_metadata["http_429"] = [asdict(item) for item in state.rate_limits]
-                if state.cached_tokens is not None:
-                    updated_metadata["cached_tokens"] = state.cached_tokens
-                changes["plan_metadata"] = updated_metadata
+                           **{name: getattr(state.stats, name) for name in _STATS_COLUMNS})
+            # Атомарное обновление JSON: чтение перед записью конфликтует у независимых транзакций.
+            metadata_parts = []
+            if state.rate_limits:
+                metadata_parts.extend(("$.http_429", sa.func.json(json.dumps([asdict(item) for item in state.rate_limits]))))
+            if state.cached_tokens is not None:
+                metadata_parts.extend(("$.cached_tokens", state.cached_tokens))
+            if state.stats.usage_details is not None:
+                metadata_parts.extend(("$.usage_details", sa.func.json(json.dumps(state.stats.usage_details, allow_nan=False))))
+            if metadata_parts:
+                changes["plan_metadata"] = sa.func.json_set(m.LLMRequest.plan_metadata, *metadata_parts)
         stmt = sa.update(m.LLMRequest).where(
             m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id,
             m.LLMRequest.status == expected.value).values(**changes)

@@ -1,7 +1,9 @@
 """Общие типы для всех провайдеров."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit
+import math
 from typing import Callable, Protocol
 
 from llm_client.settings.profiles import ModelProfile
@@ -23,32 +25,118 @@ class Usage:
     reasoning: int | None = None
     cached: int | None = field(default=None, repr=False)  # часть prompt, прочитанная из кеша
 
+    tool_tokens: int | None = None
+    adapter: str = field(default="legacy", compare=False)
+    raw: dict = field(default_factory=dict, repr=False, compare=False)
+    invalid_fields: tuple[str, ...] = field(default=(), compare=False)
+    raw_conflicts: dict = field(default_factory=dict, repr=False, compare=False)
+
+    requires_reported_total: bool = field(default=False, compare=False)
+    observed_minimum: int | None = field(default=None, compare=False)  # нижняя граница из промежуточных счётчиков
+
+    def for_endpoint(self, provider: str, model: str, endpoint: str, *,
+                     tariff_provider: str | None = None) -> "Usage":
+        # Совместимый Gemini может не включать все оплачиваемые категории в completion.
+        if (provider == "openai_compat" and self.reasoning_in_completion
+                and (model.lower().startswith("gemini-") or (tariff_provider or "").lower() == "gemini"
+                     or urlsplit(endpoint).hostname == "generativelanguage.googleapis.com")):
+            return replace(self, requires_reported_total=True)
+        return self
+
+    @property
+    def reasoning_in_completion(self) -> bool:
+        return self.adapter != "gemini_native"
+
     def legacy_json(self) -> dict[str, int]:
-        """Сохранить прежнее представление статистики только для JSON формата 2."""
+        """Сохраняем совместимость JSON формата 2."""
         return {"prompt": self.prompt or 0, "completion": self.completion or 0, "total": self.total or 0}
 
-    def update_from_api(self, data) -> None:
-        """Поток может уточнять отдельные счётчики. Значения не суммируются."""
-        incoming = self.from_api(data)
-        for name in ("prompt", "completion", "total", "reasoning", "cached"):
-            value = getattr(incoming, name)
-            if value is not None:
-                setattr(self, name, value)
+    @classmethod
+    def _parse(cls, data, adapter, mapping):
+        def read(obj, key):
+            if isinstance(obj, dict):
+                return obj.get(key)
+            return getattr(obj, key, None)
+
+        result = cls(adapter=adapter)
+        invalid = []
+        for name, paths in mapping.items():
+            valid = []
+            for path in paths:
+                value = data
+                for key in path.split("."):
+                    value = read(value, key)
+                if value is None:
+                    continue
+                if type(value) is int and 0 <= value < 2**63:
+                    result.raw[path] = value
+                    valid.append(value)
+                    continue
+                # Недопустимые данные не участвуют в учёте. Сохраняем только числовые значения.
+                if type(value) in (int, float):
+                    if type(value) is int and value.bit_length() <= 128:
+                        result.raw[path] = value
+                    elif type(value) is float and math.isfinite(value):
+                        result.raw[path] = value
+                invalid.append(name)
+            if valid:
+                setattr(result, name, max(valid))
+                if min(valid) != max(valid):
+                    result.raw_conflicts[name] = [max(valid), min(valid)]
+                    invalid.append(name)
+        result.invalid_fields = tuple(dict.fromkeys(invalid))
+        return result
 
     @classmethod
-    def from_api(cls, u) -> "Usage":
-        def value(obj, key):
-            return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+    def from_api(cls, data) -> "Usage":
+        return cls._parse(data, "openai_compat", {
+            "prompt": ("prompt_tokens",), "completion": ("completion_tokens",),
+            "total": ("total_tokens",),
+            "reasoning": ("completion_tokens_details.reasoning_tokens", "reasoning_tokens"),
+            "cached": ("prompt_tokens_details.cached_tokens",),
+        })
 
-        def counter(obj, key) -> int | None:
-            count = value(obj, key)
-            return count if type(count) is int and count >= 0 else None
+    @classmethod
+    def from_native(cls, data) -> "Usage":
+        return cls._parse(data, "gemini_native", {
+            "prompt": ("promptTokenCount",), "completion": ("candidatesTokenCount",),
+            "total": ("totalTokenCount",), "reasoning": ("thoughtsTokenCount",),
+            "cached": ("cachedContentTokenCount",), "tool_tokens": ("toolUsePromptTokenCount",),
+        })
 
-        reasoning = counter(value(u, "completion_tokens_details"), "reasoning_tokens")
-        if reasoning is None:
-            reasoning = counter(u, "reasoning_tokens")
-        return cls(counter(u, "prompt_tokens"), counter(u, "completion_tokens"),
-                   counter(u, "total_tokens"), reasoning, counter(value(u, "prompt_tokens_details"), "cached_tokens"))
+    def _update(self, incoming):
+        self.adapter = incoming.adapter
+        self.requires_reported_total |= incoming.requires_reported_total
+        for name, conflict in incoming.raw_conflicts.items():
+            prior = self.raw_conflicts.get(name, conflict)
+            self.raw_conflicts[name] = [max(prior[0], conflict[0]), min(prior[1], conflict[1])]
+        invalid = set(self.invalid_fields) | set(incoming.invalid_fields)
+        for name in ("prompt", "completion", "total", "reasoning", "cached", "tool_tokens"):
+            value = getattr(incoming, name)
+            if value is not None:
+                prior = getattr(self, name)
+                peak = max((n for n in (prior, self.raw_conflicts.get(name, [None])[0]) if n is not None), default=None)
+                if peak is not None and value < peak:
+                    self.raw_conflicts[name] = [peak, value]
+                    invalid.add(name)
+                    # Рассуждения OpenAI входят в completion; сохраняем последнее значение API.
+                    if name == "reasoning" and self.reasoning_in_completion:
+                        setattr(self, name, value)
+                    continue
+                setattr(self, name, value)
+                if name not in incoming.invalid_fields and name not in self.raw_conflicts:
+                    invalid.discard(name)
+        self.raw.update(incoming.raw)
+        self.invalid_fields = tuple(sorted(invalid))
+
+    def update_from_api(self, data) -> None:
+        self._update(self.from_api(data))
+
+    def update_from_native(self, data) -> "Usage":
+        """Обновить накопительные счётчики и вернуть поля текущего события."""
+        incoming = self.from_native(data)
+        self._update(incoming)
+        return incoming
 
 
 @dataclass

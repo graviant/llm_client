@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import UUID
 
 from llm_client import InputError, LLMClient, RequestState, RequestStatus, TaskRequest, TaskResult
-from llm_client.pricing import format_cost
+from llm_client.pricing import format_cost, calculate_cost_details, format_cost_reason
 
 
 def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog=None):
@@ -38,12 +38,14 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
     if isinstance(result, TaskResult):
         print(result.answer)
         print(f"[usage] {result.usage_comparison.summary()}")
-        print(f"[cost] {format_cost(result.cost_usd_nano)}")
+        reason = calculate_cost_details(result.usage, result.plan.tariff).reason
+        print(f"[cost] {format_cost(result.cost_usd_nano)}" + (f" ({format_cost_reason(reason)})" if reason else ""))
         if result.output_path is not None:
             print('Сохранено:', result.output_path)
     elif isinstance(result, RequestState):
         print(f"[request] {result.id} | {result.status.value} | диалог {result.session_id}")
         if result.status == RequestStatus.COMPLETED:
             print(f"[usage] {result.usage_comparison.summary()}")
-            print(f"[cost] {format_cost(result.cost_usd_nano)}")
+            reason = (result.stats.usage_details or {}).get("cost_reason")
+            print(f"[cost] {format_cost(result.cost_usd_nano)}" + (f" ({format_cost_reason(reason)})" if reason else ""))
     return result

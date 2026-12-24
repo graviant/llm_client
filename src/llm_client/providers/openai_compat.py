@@ -36,6 +36,7 @@ class OpenAICompatProvider:
         t0 = time.perf_counter()
         resp = with_retry(lambda: self.client.chat.completions.create(**params))
         result = self._collect(resp, on_token) if stream else self._single(resp)
+        result.usage = result.usage.for_endpoint(self.profile.provider, self.profile.model, self.profile.base_url)
         result.elapsed = time.perf_counter() - t0
         return result
 

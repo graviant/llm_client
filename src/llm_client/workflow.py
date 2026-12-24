@@ -26,6 +26,8 @@ from .storage import models as m
 from .storage.database import create_session_factory, create_sqlite_engine
 from .storage.entities import RequestStatus
 from .workflow_spec import WorkflowSpec
+from .usage import account_usage, usage_from_record
+from .providers.base import Usage
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,12 @@ def _upper(plan: ContextPlan) -> tuple[int, int | None]:
         return tokens, None  # дополнительные платежи за поиск не описаны тарифом
     with localcontext(Context(prec=80, rounding=ROUND_CEILING)):
         with_regular = max(Decimal(t.input), Decimal(t.cached_input or t.input))
-        amount = (plan.context_window * with_regular + plan.max_output * Decimal(t.output)) * 1000
+        if plan.provider == "gemini_native" or t.provider.lower() == "gemini" or "generativelanguage.googleapis.com" in plan.base_url:
+            # Предел видимого вывода не обязательно ограничивает все оплачиваемые рассуждения.
+            # Считаем весь консервативный резерв по максимальной известной ставке.
+            amount = tokens * max(with_regular, Decimal(t.output), Decimal(t.tool_input or "0")) * 1000
+        else:
+            amount = (plan.context_window * with_regular + plan.max_output * Decimal(t.output)) * 1000
         cost = int(amount.to_integral_value(rounding=ROUND_CEILING))
     return tokens, cost if cost < 2**63 else None
 
@@ -346,6 +353,18 @@ class WorkflowRunner:
             return remaining
         return None
 
+    @staticmethod
+    def _accounting(req, endpoint):
+        if req is None:
+            return None
+        details = req.plan_metadata.get("usage_details")
+        usage = usage_from_record(details) if details and details.get("version") == 1 else Usage(
+            req.prompt_tokens, req.completion_tokens, req.total_tokens, req.reasoning_tokens)
+        # Для прежних записей восстанавливаем контракт по сохранённой модели и адресу.
+        tariff = req.plan_metadata.get("tariff") or {}
+        return account_usage(usage.for_endpoint(req.provider, req.model_name, endpoint,
+                                                 tariff_provider=tariff.get("provider")))
+
     def _guard(self, rid, aid, owner, step, plan):
         with self.write_factory.begin() as db:
             run = self._run(db, rid)
@@ -364,8 +383,24 @@ class WorkflowRunner:
             sent = [a for a in self._attempts(db, rid) if a.sent]
             if limits.max_requests is not None and len(sent) >= limits.max_requests:
                 raise WorkflowStop("LIMIT", "request_limit")
+            # Причина завершения попытки не определяет достоверность статистики.
+            # При повторном запуске читаем неизменяемые данные исходного запроса.
+            accounting = {a.id: self._accounting(db.get(m.LLMRequest, a.id), definition["endpoint"])
+                          for a in sent}
             def used(actual, upper):
-                values = [getattr(a, actual) if getattr(a, actual) is not None else getattr(a, upper) for a in sent]
+                values = []
+                for a in sent:
+                    measured, bound = getattr(a, actual), getattr(a, upper)
+                    stats = accounting[a.id]
+                    if (stats is None or stats.inconsistent or stats.total is None
+                            or a.error_code == "inconsistent_usage"):
+                        minimum = stats.minimum if stats is not None and actual == "actual_tokens" else 0
+                        values.append(max(measured or 0, minimum, bound) if bound is not None else None)
+                    elif actual == "actual_tokens":
+                        values.append(max(measured, stats.total) if measured is not None
+                                      else max(bound, stats.total) if bound is not None else None)
+                    else:
+                        values.append(measured if measured is not None else bound)
                 return sum(values) if all(v is not None for v in values) else None
             for maximum, now, prior, code in (
                 (limits.max_tokens, tokens, used("actual_tokens", "upper_tokens"), "token_limit"),
@@ -433,13 +468,13 @@ class WorkflowRunner:
             req = db.get(m.LLMRequest, aid)
             if req is not None and req.session_id != run.session_id:
                 raise WorkflowStop("UNKNOWN", "foreign_request")
+            inconsistent = False
             if req is not None:
-                counts = [req.total_tokens]
-                if req.prompt_tokens is not None and req.completion_tokens is not None:
-                    counts.append(req.prompt_tokens + req.completion_tokens)
-                valid = [n for n in counts if type(n) is int and 0 <= n < 2**63]
-                attempt.actual_tokens = max(valid) if valid else None
-                attempt.actual_cost = req.cost_usd_nano if req.cost_usd_nano is not None and req.cost_usd_nano >= 0 else None
+                accounting = self._accounting(req, run.definition["endpoint"])
+                attempt.actual_tokens = accounting.total
+                inconsistent = accounting.inconsistent
+                attempt.actual_cost = (req.cost_usd_nano if not inconsistent and accounting.total is not None
+                                       and req.cost_usd_nano is not None and req.cost_usd_nano >= 0 else None)
             if req is not None and req.status == "COMPLETED":
                 attempt.sent = True
                 answer = self._answer(db, run, aid)
@@ -447,6 +482,8 @@ class WorkflowRunner:
                 limits = run.definition["limits"]
                 if not answer or req.finish_reason != "stop":
                     code = "incomplete_response"
+                elif inconsistent:
+                    code = "inconsistent_usage"
                 elif (limits["max_tokens"] is not None and attempt.actual_tokens is None or
                       limits["max_cost_usd_nano"] is not None and attempt.actual_cost is None):
                     code = "missing_usage"

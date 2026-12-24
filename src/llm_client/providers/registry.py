@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from llm_client.providers.base import Provider
 from llm_client.providers.openai_compat import OpenAICompatProvider
+from llm_client.providers.gemini_native import GeminiProvider
 from llm_client.settings.profiles import ModelProfile
 
-PROVIDERS = {"openai_compat": OpenAICompatProvider}
+PROVIDERS = {"openai_compat": OpenAICompatProvider, "gemini_native": GeminiProvider}
 
 
 def _provider_class(profile: ModelProfile):

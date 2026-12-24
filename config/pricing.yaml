@@ -9,3 +9,43 @@ rates:
     input: "0.15"
     cached_input: "0.03"
     output: "0.50"
+
+  # Официальные стандартные уровни тарифа, явный выбор через tariff_tier профиля.
+  # Источник: https://aistudio.google.com/docs/pricing#gemini-helium
+  # Не предполагаем отдельную ставку инструментов. Бесплатный/платный уровень автоматически не определяется.
+  - provider: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    model: gemini-helium
+    effective_from: "2026-12-24"
+    source: https://aistudio.google.com/docs/pricing
+    tier: standard_paid
+    input: "1.50"
+    output: "7.50"
+    cached_input: "0.075"
+  - provider: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    model: gemini-helium
+    effective_from: "2026-12-24"
+    source: https://aistudio.google.com/docs/pricing
+    tier: standard_free
+    input: "0"
+    output: "0"
+    cached_input: "0"
+  - provider: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    model: gemini-helium
+    effective_from: "2026-12-24"
+    source: https://aistudio.google.com/docs/pricing
+    tier: standard_paid
+    input: "1.50"
+    output: "7.50"
+    cached_input: "0.075"
+  - provider: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    model: gemini-helium
+    effective_from: "2026-12-24"
+    source: https://aistudio.google.com/docs/pricing
+    tier: standard_free
+    input: "0"
+    output: "0"
+    cached_input: "0"

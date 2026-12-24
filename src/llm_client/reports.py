@@ -53,6 +53,12 @@ class StatsRow:
     total_known: int = 0
     cost_usd_nano: int | None = None
     cost_known: int = 0
+    accounted_tokens: int | None = None
+    accounted_known: int = 0
+    tool_tokens: int | None = None
+    tool_known: int = 0
+    unattributed_tokens: int | None = None
+    unattributed_known: int = 0
 
     @property
     def requests(self) -> int:
@@ -96,6 +102,9 @@ def _summary(title: str, row: StatsRow) -> str:
         f"ответ {tokens(row.completion_tokens, row.completion_known)}, "
         f"рассуждения {tokens(row.reasoning_tokens, row.reasoning_known)}, "
         f"всего по API {tokens(row.total_tokens, row.total_known)}\n"
+        f"  Учтено {tokens(row.accounted_tokens, row.accounted_known)}, "
+        f"инструменты {tokens(row.tool_tokens, row.tool_known)}, "
+        f"без категории {tokens(row.unattributed_tokens, row.unattributed_known)}\n"
         f"  Известная стоимость: {format_cost(row.cost_usd_nano)} | "
         f"с расчётом {row.cost_known} ({_percent(row.cost_coverage_percent)}), без расчёта {row.cost_unknown}\n"
         f"  Ошибки {row.failed}, отменено {row.cancelled}, прервано {row.interrupted}, "

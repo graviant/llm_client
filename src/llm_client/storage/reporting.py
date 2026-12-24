@@ -28,16 +28,31 @@ def _total(groups: tuple[StatsRow, ...]) -> StatsRow:
 
 
 def query_stats(db: Session, filters: StatsFilter) -> StatsReport:
-    provider = Request.plan_metadata[("tariff", "provider")].as_string()
+    recorded = Request.plan_metadata[("usage_details", "version")].as_integer() == 1
+    provider = sa.case((recorded, sa.func.coalesce(Request.plan_metadata[("tariff", "provider")].as_string(),
+                                                  Request.provider)),
+                       else_=Request.plan_metadata[("tariff", "provider")].as_string())
+    accounted = sa.case((recorded, Request.plan_metadata[("usage_details", "accounted_total")].as_integer()),
+                        else_=Request.total_tokens)
+    tool = Request.plan_metadata[("usage_details", "counts", "tool_tokens")].as_integer()
+    unattributed = Request.plan_metadata[("usage_details", "unattributed_tokens")].as_integer()
     dimensions = {
         "project": ChatSession.project_id, "session": Request.session_id,
         "provider": provider, "model": Request.model_name, "profile": Request.profile_name,
     }
     done = Request.status == RequestStatus.COMPLETED.value
     required = (Request.prompt_tokens, Request.completion_tokens, Request.total_tokens)
-    complete = sa.and_(*(col.is_not(None) for col in required))
-    missing = sa.and_(*(col.is_(None) for col in (*required, Request.reasoning_tokens)))
-    counters = (*required, Request.reasoning_tokens)
+    complete = sa.and_(*(col.is_not(None) for col in required),
+                      sa.or_(~sa.func.coalesce(recorded, False),
+                             sa.and_(Request.plan_metadata[("usage_details", "inconsistent")].as_boolean() == False,
+                                     unattributed == 0)))
+    cached = sa.case((recorded, Request.plan_metadata[("usage_details", "counts", "cached")].as_integer()),
+                     else_=Request.plan_metadata["cached_tokens"].as_integer())
+    observed_minimum = Request.plan_metadata[("usage_details", "observed_minimum")].as_integer()
+    missing = sa.and_(*(col.is_(None) for col in (*required, Request.reasoning_tokens, tool, cached,
+                                                observed_minimum)))
+    counters = [(col.key.removesuffix("_tokens"), col) for col in (*required, Request.reasoning_tokens)]
+    counters.extend((("accounted", accounted), ("tool", tool), ("unattributed", unattributed)))
     cost = Request.cost_usd_nano
     unit = 1_000_000_000
     # Складываем целые доллары и остатки отдельно, чтобы избежать переполнения SUM в SQLite.
@@ -45,8 +60,9 @@ def query_stats(db: Session, filters: StatsFilter) -> StatsReport:
         *(_count(Request.status == status.value).label(status.value.lower()) for status in RequestStatus),
         _count(done & complete).label("complete"),
         _count(done & missing).label("missing"),
-        *(sa.func.sum(col).filter(done).label(col.key) for col in counters),
-        *(sa.func.count(col).filter(done).label(col.key.removesuffix("_tokens") + "_known") for col in counters),
+        *(sa.func.count(value).filter(done).label(name + "_known") for name, value in counters),
+        *(sa.func.sum(value // unit).filter(done).label(name + "_high") for name, value in counters),
+        *(sa.func.sum(value % unit).filter(done).label(name + "_low") for name, value in counters),
         sa.func.count(cost).filter(done).label("cost_known"),
         sa.func.sum(cost // unit).filter(done).label("dollars"),
         sa.func.sum(cost % unit).filter(done).label("fraction"),
@@ -65,6 +81,9 @@ def query_stats(db: Session, filters: StatsFilter) -> StatsReport:
         values = dict(record)
         dollars, fraction = values.pop("dollars"), values.pop("fraction")
         values["cost_usd_nano"] = None if dollars is None else int(dollars) * unit + int(fraction)
+        for name, _ in counters:
+            high, low = values.pop(name + "_high"), values.pop(name + "_low")
+            values[name + "_tokens"] = None if high is None else int(high) * unit + int(low)
         values["partial"] = values["completed"] - values["complete"] - values["missing"]
         if values.get("key") is not None:
             values["key"] = str(values["key"])

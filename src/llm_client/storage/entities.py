@@ -9,7 +9,7 @@ from uuid import UUID
 
 from ..pricing import Tariff
 from ..providers.base import RateLimitEvent, Usage
-from ..usage import UsageComparison
+from ..usage import UsageComparison, usage_from_record
 
 
 class RequestStatus(str, Enum):
@@ -129,9 +129,15 @@ class RequestStats:
     total_tokens: int | None = None
     elapsed_ms: int | None = None
     cost_usd_nano: int | None = None
+    usage_details: dict | None = field(default=None, repr=False, compare=False)
+
+    cached_tokens: int | None = field(default=None, repr=False, compare=False)
 
     def usage(self) -> Usage:
-        return Usage(self.prompt_tokens, self.completion_tokens, self.total_tokens, self.reasoning_tokens)
+        if self.usage_details and self.usage_details.get("version") == 1:
+            return usage_from_record(self.usage_details)
+        return Usage(self.prompt_tokens, self.completion_tokens, self.total_tokens, self.reasoning_tokens,
+                     cached=self.cached_tokens)
 
 
 @dataclass(frozen=True)

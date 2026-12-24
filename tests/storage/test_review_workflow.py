@@ -178,3 +178,46 @@ def test_global_deadline_includes_preparation(env, monkeypatch, slow_stage):
     assert len(provider.calls) == result.sent_requests == slow_stage - 1
     assert result.error_code == "time_limit" and not result.verified
     assert result.model_status == ("REJECTED" if slow_stage == 2 else "UNVERIFIED")
+
+
+def test_g15_native_review_shared_budget(env):
+    review,pid,_,provider,_=env
+    native=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":97})
+    replies=[ChatResult(verdict("bad",False),"stop",native),ChatResult("fixed","stop",native),ChatResult(verdict("fixed",True),"stop",native)]
+    # Профиль cloud из фикстуры резервирует context_window + max_output = 1700 на каждую отправку.
+    provider.extend(replies)
+    result=review.run(pid,"task",["criterion"],"bad",limits=WorkflowLimits(max_tokens=1700+2*97))
+    assert result.model_status=="APPROVED" and result.sent_requests==3 and result.total_tokens==291
+    provider.extend(replies[:2])
+    result=review.run(pid,"task",["criterion"],"bad",limits=WorkflowLimits(max_tokens=1700+2*97-1))
+    assert result.model_status=="UNVERIFIED" and result.error_code=="token_limit" and result.sent_requests==2 and result.total_tokens==194
+
+
+def test_g15_review_shared_monetary_budget(env):
+    review,pid,_,provider,_=env
+    (review.workflow.base_dir/"config/pricing.yaml").write_text("rates:\n  - provider: gemini\n    base_url: http://localhost:11434/v1\n    model: test-local\n    effective_from: 2026-01-01\n    source: local\n    input: 1.50\n    output: 7.50\n",encoding="utf-8")
+    native=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":97})
+    replies=[ChatResult(verdict("bad",False),"stop",native),ChatResult("fixed","stop",native),ChatResult(verdict("fixed",True),"stop",native)]
+    cost=433500; upper=4100*7500
+    provider.extend(replies)
+    result=review.run(pid,"task",["criterion"],"bad",model="local",limits=WorkflowLimits(max_cost_usd_nano=upper+2*cost))
+    assert result.model_status=="APPROVED" and result.sent_requests==3 and result.cost_usd_nano==3*cost
+    provider.extend(replies[:2])
+    result=review.run(pid,"task",["criterion"],"bad",model="local",limits=WorkflowLimits(max_cost_usd_nano=upper+2*cost-1))
+    assert result.model_status=="UNVERIFIED" and result.error_code=="cost_limit" and result.sent_requests==2 and result.cost_usd_nano==2*cost
+
+
+def test_g14_review_stops_on_compatible_gemini_without_total(env):
+    import yaml
+    review,pid,_,provider,_=env
+    path=review.workflow.base_dir/"config/models.yaml"
+    data=yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["profiles"]["local"]["model"]="gemini-helium"
+    path.write_text(yaml.safe_dump(data),encoding="utf-8")
+    usage=Usage.from_api({"prompt_tokens":49,"completion_tokens":3})
+    provider.extend([ChatResult(verdict("bad",False),"stop",usage),
+                     ChatResult("fixed","stop",usage)])
+    result=review.run(pid,"task",["criterion"],"bad",model="local",
+                      limits=WorkflowLimits(max_tokens=4100+52))
+    assert result.model_status=="UNVERIFIED" and result.error_code=="missing_usage"
+    assert result.sent_requests==len(provider.calls)==1 and result.total_tokens is None

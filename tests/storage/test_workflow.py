@@ -482,3 +482,125 @@ def test_helium_workflow(env, monkeypatch, size, window, output):
                 meta = request.plan_metadata
                 assert meta["usable_context"] == window and meta["max_output"] == output
                 assert meta["prompt_budget"] == window - output
+
+
+def test_g13_disjoint_usage_and_missing_total(env):
+    runner,pid,_,provider,_=env
+    compat=Usage.from_api({"prompt_tokens":49,"completion_tokens":3,"total_tokens":128})
+    native=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":97})
+    provider.extend([ChatResult("first","stop",compat),ChatResult("second","stop",native)])
+    result=runner.start(spec(2),pid,"original")
+    assert result.status=="COMPLETED" and result.total_tokens==225
+    complete=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"toolUsePromptTokenCount":0})
+    provider.extend([ChatResult("complete","stop",complete)])
+    result=runner.start(spec(1),pid,"original")
+    assert result.total_tokens==97 and result.status=="COMPLETED"
+    incompatible=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":60})
+    provider.extend([ChatResult("contradiction","stop",incompatible)])
+    result=runner.start(spec(2),pid,"original")
+    assert result.total_tokens==97 and result.status=="FAILED" and result.error_code=="inconsistent_usage"
+
+
+def test_g14_native_exact_limits_and_missing_usage(env):
+    runner,pid,_,provider,_=env
+    config=runner.base_dir/"config/models.yaml"
+    raw=config.read_text(encoding="utf-8").replace("test-local","gemini-helium").replace("http://localhost:11434/v1","https://example.invalid/v1beta")
+    raw=raw.replace("local:\n    provider: openai_compat","local:\n    provider: gemini_native")
+    config.write_text(raw,encoding="utf-8")
+    pricing=runner.base_dir/"config/pricing.yaml"
+    pricing.write_text("rates:\n  - provider: gemini\n    base_url: https://example.invalid/v1beta\n    model: gemini-helium\n    effective_from: 2026-01-01\n    source: local\n    input: 1.50\n    output: 7.50\n",encoding="utf-8")
+    preview=runner.preview(spec(1),pid,"original",model="local")[0]
+    assert preview.upper_cost_usd_nano==preview.upper_tokens*7500
+    usage=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":97})
+    provider.extend([ChatResult("ok","stop",usage)])
+    exact=WorkflowLimits(max_tokens=preview.upper_tokens,max_cost_usd_nano=preview.upper_cost_usd_nano)
+    result=runner.start(spec(1),pid,"original",model="local",limits=exact)
+    assert result.status=="COMPLETED" and result.total_tokens==97
+    for limits in (WorkflowLimits(max_tokens=preview.upper_tokens-1),WorkflowLimits(max_cost_usd_nano=preview.upper_cost_usd_nano-1)):
+        result=runner.start(spec(1),pid,"original",model="local",limits=limits)
+        assert result.status=="LIMIT" and result.sent_requests==0
+    previous=len(provider.calls)
+    provider.extend([ChatResult("missing","stop",Usage.from_native({"promptTokenCount":10,"candidatesTokenCount":5}))])
+    result=runner.start(spec(2),pid,"original",model="local",limits=WorkflowLimits(max_tokens=2*preview.upper_tokens))
+    assert result.status=="FAILED" and result.error_code=="missing_usage" and len(provider.calls)==previous+1
+    pricing.unlink()
+    result=runner.start(spec(1),pid,"original",model="local",limits=WorkflowLimits(max_cost_usd_nano=10**9))
+    assert result.status=="LIMIT" and result.sent_requests==0
+
+
+def test_g15_native_recovery_after_saved_no_double_count(env,monkeypatch):
+    runner,pid,_,provider,_=env
+    rid=uuid4(); usage=Usage.from_native({"promptTokenCount":49,"candidatesTokenCount":3,"thoughtsTokenCount":45,"totalTokenCount":97})
+    provider.extend([ChatResult("first","stop",usage),ChatResult("second","stop",usage)])
+    settle=runner._settle
+    monkeypatch.setattr(runner,"_settle",lambda *args,**kwargs: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt): runner.start(spec(2),pid,"original",run_id=rid)
+    assert len(provider.calls)==1
+    monkeypatch.setattr(runner,"_settle",settle)
+    result=runner.resume(rid)
+    assert result.status=="COMPLETED" and result.total_tokens==194 and result.sent_requests==2
+    assert runner.resume(rid)==result and len(provider.calls)==2
+
+
+@pytest.mark.parametrize("finish,text", [("stop", "answer"), ("length", "piece"), ("content_filter", "")])
+def test_g15_retry_reserves_inconsistent_usage(env, finish, text):
+    runner, pid, _, provider, clock = env
+    wrong = Usage.from_native({"promptTokenCount": 10, "candidatesTokenCount": 3,
+        "thoughtsTokenCount": 2, "toolUsePromptTokenCount": 0, "totalTokenCount": 8})
+    exact = Usage.from_native({"promptTokenCount": 10, "candidatesTokenCount": 3,
+        "thoughtsTokenCount": 2, "toolUsePromptTokenCount": 0, "totalTokenCount": 15})
+    provider.extend([ChatResult(text, finish, wrong), ChatResult("ok", "stop", exact)])
+    upper = runner.preview(spec(1), pid, "original")[0].upper_tokens
+    result = runner.start(spec(1), pid, "original", limits=WorkflowLimits(max_tokens=upper+15))
+    assert result.status == "FAILED" and result.sent_requests == 1
+    with WorkflowRunner(runner.database, base_dir=runner.base_dir,
+                        provider_factory=lambda _: provider, clock=clock) as other:
+        resumed = other.resume(result.id)
+    assert resumed.status == "LIMIT" and resumed.error_code == "token_limit"
+    assert resumed.sent_requests == len(provider.calls) == 1
+
+
+def test_g14_compatible_gemini_missing_total_after_restart(env):
+    import yaml
+    runner, pid, _, provider, clock = env
+    repo = Path(__file__).resolve().parents[2]
+    base = runner.base_dir
+    models = yaml.safe_load((repo/"config/models.yaml").read_text(encoding="utf-8"))
+    models["profiles"]["helium-small"]["tariff_tier"] = "standard_paid"
+    (base/"config/models.yaml").write_text(yaml.safe_dump(models), encoding="utf-8")
+    (base/"config/pricing.yaml").write_bytes((repo/"config/pricing.yaml").read_bytes())
+    raw = Usage.from_api({"prompt_tokens":49,"completion_tokens":3,
+                          "prompt_tokens_details":{"cached_tokens":0}})
+    provider.extend([ChatResult("answer","stop",raw)]*2)
+    opts = {"model":"helium-small"}
+    plan = runner.preview(spec(2),pid,"original",**opts)[0]
+    assert plan.upper_cost_usd_nano is not None
+    limits = WorkflowLimits(max_tokens=plan.upper_tokens+52,
+                            max_cost_usd_nano=plan.upper_cost_usd_nano+96000)
+    result = runner.start(spec(2),pid,"original",limits=limits,**opts)
+    assert (result.status,result.error_code,result.sent_requests)==("FAILED","missing_usage",1)
+    assert result.total_tokens is None and result.cost_usd_nano is None
+    rid = result.steps[0].request_id
+    with runner.engine.connect() as conn:
+        meta = conn.scalar(sa.select(m.LLMRequest.plan_metadata).where(m.LLMRequest.id==rid))
+        assert meta["usage_details"]["requires_reported_total"]
+        assert meta["usage_details"]["minimum"]==52
+        assert meta["usage_details"]["cost_reason"]=="incomplete_usage"
+        assert conn.scalar(sa.select(m.LLMRequest.cost_usd_nano).where(m.LLMRequest.id==rid)) is None
+    with WorkflowRunner(runner.database,base_dir=base,provider_factory=lambda _:provider,clock=clock) as other:
+        retried=other.resume(result.id)
+    assert retried.status=="LIMIT" and retried.error_code=="token_limit" and len(provider.calls)==1
+    # Имитируем запись и попытку, сохранённые до исправления, не меняя их цену повторно.
+    with runner.engine.begin() as conn:
+        old_details = meta["usage_details"]
+        del old_details["requires_reported_total"]
+        old_details.update(accounted_total=52,total_source="calculated",unattributed_tokens=0,cost_reason=None)
+        conn.execute(sa.update(m.LLMRequest).where(m.LLMRequest.id==rid).values(
+            plan_metadata=meta,cost_usd_nano=96000))
+        conn.execute(sa.update(m.WorkflowAttempt).where(m.WorkflowAttempt.id==rid).values(
+            actual_tokens=52,actual_cost=96000))
+    with WorkflowRunner(runner.database,base_dir=base,provider_factory=lambda _:provider,clock=clock) as other:
+        retried=other.resume(result.id)
+    assert retried.status=="LIMIT" and retried.error_code=="token_limit" and len(provider.calls)==1
+    with runner.engine.connect() as conn:
+        assert conn.scalar(sa.select(m.LLMRequest.cost_usd_nano).where(m.LLMRequest.id==rid))==96000

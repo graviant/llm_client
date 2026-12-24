@@ -58,6 +58,8 @@ class ModelProfile:
     max_output_limit: int | None = None  # ограничение сервера для всех режимов
     supported_parameters: tuple[str, ...] | None = None
 
+    tariff_tier: str | None = None
+
     @property
     def prompt_budget(self) -> int:
         return self.usable_context - self.max_output
@@ -87,6 +89,8 @@ class ModelProfile:
         url = urlsplit(self.base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
             raise ValueError(f"{self.name}: нужен адрес HTTP(S) без учётных данных в base_url")
+        if self.tariff_tier is not None and (not isinstance(self.tariff_tier, str) or not self.tariff_tier.strip()):
+            raise ValueError("Некорректный уровень тарифа")
         if self.max_output_limit is not None:
             if type(self.max_output_limit) is not int or self.max_output_limit <= 0:
                 raise ValueError(f"{self.name}: max_output_limit должен быть положительным целым")

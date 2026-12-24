@@ -20,7 +20,7 @@ from .file_policy import FilePolicy
 from .json_import import ImportResult, import_json
 from .markdown import write_answer
 from .preparation import RequestData, prepare_request, request_stats
-from .pricing import Tariff, calculate_cost, load_tariff
+from .pricing import Tariff, calculate_cost, calculate_cost_details, load_tariff, usage_for_tariff
 from .prompt_catalog import PromptCatalog
 from .project_loader import common_root, file_label, scan_project
 from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
@@ -31,7 +31,7 @@ from .settings.profiles import ROOT, ModelProfile, load_profile
 from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import StoredAnswer
-from .usage import UsageComparison
+from .usage import UsageComparison, usage_record
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,7 @@ class ContextPlan:
     instruction_tokens: int = 0
     context_window: int | None = None
     source_hashes: tuple[str, ...] = ()
+    provider: str = "openai_compat"
 
     @property
     def remaining_tokens(self) -> int:
@@ -400,7 +401,11 @@ class LLMClient:
                 if remaining is not None:
                     actual_profile = replace(profile, timeout=min(profile.timeout, max(1, int(remaining))))
             with observe_rate_limits(on_limit):
-                return self._provider_factory(actual_profile).chat(plan.messages)
+                result = self._provider_factory(actual_profile).chat(plan.messages)
+                result.usage = result.usage.for_endpoint(actual_profile.provider, actual_profile.model,
+                                                         actual_profile.base_url)
+                result.usage = usage_for_tariff(result.usage, plan.tariff)
+                return result
 
         if isinstance(session, SessionState):
             assert execution is not None
@@ -524,7 +529,7 @@ class LLMClient:
             history_message_ids=meta.message_ids, tariff=meta.tariff,
             prompt_name=prompt_name, instruction_sha256=meta.instruction_sha256,
             instruction_tokens=costs["system"], context_window=profile.context_window,
-            source_hashes=tuple(item.sha256 for item in data.selected_files or ()),
+            source_hashes=tuple(item.sha256 for item in data.selected_files or ()), provider=profile.provider,
         )
         self._log_plan(plan)
         return plan, data
@@ -556,9 +561,9 @@ class LLMClient:
         stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S_%f') + '_' + uuid4().hex
         labels = [file_label(p, session.project_root, i) for i, p in enumerate(plan.files, 1)]
         cost = calculate_cost(res.usage, plan.tariff)
-        billing = {}
+        billing = dict(usage_details=usage_record(res.usage, calculate_cost_details(res.usage, plan.tariff).reason))
         if plan.tariff is not None:
-            billing = dict(tariff=asdict(plan.tariff), cached_tokens=res.usage.cached, cost_usd_nano=cost)
+            billing.update(tariff=asdict(plan.tariff), cached_tokens=res.usage.cached, cost_usd_nano=cost)
         session.add_turn(task, labels, answer,
                          profile=plan.profile, model=plan.model,
                          finish_reason=reason, usage=res.usage.legacy_json(), **billing)
