@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from .context.builder import build_messages
@@ -18,7 +19,11 @@ from .storage.entities import (
     ContextFragment, PlanMetadata, PreparedRequest, RequestStats, SelectedFile, SessionState,
 )
 
-BUILDER_VERSION = "2"
+if TYPE_CHECKING:
+    from .retrieval import SearchRequest
+    from .search_index import SearchHit
+
+BUILDER_VERSION = "3"
 
 # В журнал передаются только известные параметры генерации. Произвольные поля
 # extra_body, сетевые настройки и схемы с пользовательскими текстами туда не входят.
@@ -63,6 +68,10 @@ class RequestData:
     selected_files: tuple[SelectedFile, ...] | None
     snapshots: dict[str, bytes] = field(repr=False)
     request: PreparedRequest | None
+    search_hits: tuple[SearchHit, ...] = field(default=(), repr=False)
+    verification_hits: tuple[SearchHit, ...] = field(default=(), repr=False)
+    decision_hits: tuple[SearchHit, ...] = field(default=(), repr=False)
+    manual_hashes: tuple[tuple[Path, str], ...] = ()
 
     @property
     def history_count(self) -> int:
@@ -74,7 +83,8 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                     root: Path | None, policy: FilePolicy, request_id: UUID | None = None,
                     snapshot_enabled: bool = False, stream: bool = False,
                     overrides: dict | None = None, tariff: Tariff | None = None, log=print,
-                    prompt_name: str | None = None, include_history: bool = True) -> RequestData:
+                    prompt_name: str | None = None, include_history: bool = True,
+                    search_request: SearchRequest | None = None) -> RequestData:
     """None вместо списка файлов сохраняет выбор сессии. JSON-история не имеет UUID."""
     params = generation_parameters(profile, stream, {} if overrides is None else overrides)
     budget = profile.usable_context - params["max_tokens"]
@@ -92,10 +102,16 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
     paths = list(dict.fromkeys(policy.require(path) for path in files or ()))
     root = root.resolve() if root is not None else common_root(paths)
     chunks, fragments, selected = [], [], []
-    snapshots = {}
+    snapshots, manual = {}, {}
     for index, path in enumerate(paths, 1):
-        source = read_source(path, policy=policy, snapshot=snapshot_enabled)
+        if search_request is not None:
+            from .retrieval import current_source
+            source = current_source(path, profile.api_key_env, snapshot=snapshot_enabled)
+        else:
+            source = read_source(path, policy=policy, snapshot=snapshot_enabled)
+        manual[path] = source
         name = file_label(path, root, index)
+        policy.check_text(name, "метка файла")
         if root is not None and path.is_relative_to(root):
             selected.append(SelectedFile(name, source.sha256))
         else:
@@ -113,13 +129,53 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                 char_count=len(text), estimated_tokens=estimate_tokens(text, profile.tokenizer_safety),
             ))
 
+    materials = render_materials(chunks) if chunks else ""
+    retrieval = None
+    if search_request is not None:
+        from .retrieval import prepare_retrieval
+        # Обязательное ядро проверяем до потенциально дорогого поиска.
+        # Используем тот же сборщик, чтобы превышение считалось одинаково.
+        build_messages(instruction=instruction, history=[], materials=materials, task=task,
+                       budget=budget, safety=profile.tokenizer_safety,
+                       merge_user_messages=profile.capabilities.merge_user_messages)
+        retrieval = prepare_retrieval(search_request, root, manual, snapshot=snapshot_enabled,
+                                      safety=profile.tokenizer_safety)
     prepared = build_messages(
-        instruction=instruction, history=transport if include_history else [], materials=render_materials(chunks) if chunks else "",
+        instruction=instruction, history=transport if include_history else [], materials=materials,
         task=task, budget=budget, safety=profile.tokenizer_safety,
         merge_user_messages=profile.capabilities.merge_user_messages,
+        search_materials=retrieval.materials if retrieval is not None else (),
+        history_ids=tuple(msg.id for msg in history.messages)
+        if isinstance(history, SessionState) and include_history else (),
     )
+    search_plan, search_hits, verification_hits, decision_hits = None, (), (), ()
+    if retrieval is not None:
+        search_plan, search_hits = retrieval.finish(prepared.search_ids, prepared.search_reasons)
+        # Покрытое ручным файлом или полной парой закрепление тоже должно
+        # оставаться действительным на момент отправки.
+        verification_ids = tuple(dict.fromkeys((*prepared.search_ids, *search_request.pinned)))
+        verification_hits = tuple(retrieval.hits[uid] for uid in verification_ids)
+        detailed_ids = search_plan.detailed_ids
+        decision_hits = tuple(retrieval.hits[d.chunk_id] for d in search_plan.decisions
+                              if d.chunk_id in detailed_ids)
+        # В request_contexts остаются только действительно включённые исходники.
+        # Исторические UUID и координаты записываются отдельно в метаданные.
+        for hit in search_hits:
+            source = retrieval.sources.get(hit.id)
+            if source is None:
+                continue
+            if source.snapshot is not None:
+                snapshots.setdefault(source.sha256, source.snapshot)
+            fragments.append(ContextFragment(
+                position=len(fragments), relative_path=hit.path, sha256=source.sha256,
+                encoding=source.encoding, start_line=hit.start_line, end_line=hit.end_line,
+                start_column=hit.start_column, char_count=len(hit.text),
+                estimated_tokens=estimate_tokens(hit.text, profile.tokenizer_safety),
+            ))
     for message in prepared.history:
         policy.check_text(message["content"], "история диалога")
+    for message in prepared.messages:
+        policy.check_text(message["content"], "контекст запроса")
     # Отбор сохраняет непрерывный хвост истории, даже если тексты пар совпадают.
     skipped = len(transport) - len(prepared.history)
     ids = ()
@@ -132,7 +188,7 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
         usable_context=profile.usable_context, max_output=params["max_tokens"],
         history_pairs_included=len(prepared.history) // 2, history_pairs_skipped=skipped // 2,
         tokens_by_section=prepared.tokens, merge_user_messages=profile.capabilities.merge_user_messages,
-        prompt_name=prompt_name,
+        prompt_name=prompt_name, search=search_plan,
     )
     parameters = _safe_parameters(params, policy)
     request = None
@@ -141,7 +197,9 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
         request = PreparedRequest(request_id, info.project_id, info.id, info.revision, profile.name,
                                   profile.provider, profile.model, parameters, metadata, tuple(fragments))
     return RequestData(prepared.messages, metadata, parameters, tuple(fragments),
-                       None if files is None else tuple(selected), snapshots, request)
+                       None if files is None else tuple(selected), snapshots, request,
+                       search_hits, verification_hits, decision_hits,
+                       tuple((path, source.sha256) for path, source in manual.items()))
 
 
 def request_stats(result: ChatResult, tariff: Tariff | None = None) -> RequestStats:

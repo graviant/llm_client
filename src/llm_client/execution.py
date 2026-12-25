@@ -6,12 +6,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from .file_policy import FilePolicy
+from .file_policy import ContextChanged, FilePolicy
 from .preparation import RequestData, request_stats
 from .providers.base import ChatResult, RateLimitEvent
 from .providers.retry import RateLimitExceeded
 from .storage import UnitOfWorkFactory
-from .storage.entities import Message, Project, RequestState, RequestStatus as Status, SessionState
+from .storage.entities import Message, Project, RequestState, RequestStatus as Status, SearchPlan, SessionState
 
 
 @dataclass(frozen=True)
@@ -63,16 +63,24 @@ class SessionExecution:
         return current
 
     def _finish(self, state: RequestState, status: Status, code: str | None = None,
-                response: ChatResult | None = None) -> RequestState:
+                response: ChatResult | None = None, search_plan: SearchPlan | None = None) -> RequestState:
         final = replace(state, status=status, finished_at=_now(), error_code=code)
         if response is not None:
             final = replace(final, stats=request_stats(response, state.tariff),
                             cached_tokens=response.usage.cached, finish_reason=response.finish_reason)
         with self.factory() as work:
-            if work.requests.transition(state.status, final):
+            if self._transition(work, state.status, final, search_plan):
                 work.commit()
                 return final
             return self._current(work, state.id)
+
+    @staticmethod
+    def _transition(work, expected, state, search_plan=None):
+        # Старые пользовательские реализации хранилища в ручном режиме
+        # продолжают вызываться по прежнему контракту.
+        if search_plan is None:
+            return work.requests.transition(expected, state)
+        return work.requests.transition(expected, state, search_plan=search_plan)
 
     @staticmethod
     def _current(work, request_id: UUID) -> RequestState:
@@ -82,10 +90,18 @@ class SessionExecution:
         return current
 
     def execute(self, data: RequestData, history: SessionState, task: str, policy: FilePolicy,
-                send: Callable[[], ChatResult], rate_limits: list[RateLimitEvent]) -> ChatResult | RequestState:
+                send: Callable[..., ChatResult], rate_limits: list[RateLimitEvent],
+                context_guard: Callable[[], SearchPlan | None] | None = None,
+                final_search: Callable[[], SearchPlan | None] | None = None) -> ChatResult | RequestState:
         request = data.request
         if request is None:
             raise ValueError("Нет подготовленного запроса")
+        stored_search = request.plan_metadata.search
+        if final_search is not None and stored_search is not None:
+            # Резервируем UUID до проверки, но не сохраняем координаты и
+            # имена источников, чья доступность могла измениться после preview.
+            stored_search = stored_search.redact(stored_search.detailed_ids, reason="pending_verification")
+            request = replace(request, plan_metadata=replace(request.plan_metadata, search=stored_search))
         with self.factory() as work:
             if self.new_session is not None:
                 # Сессия появляется только вместе с PENDING. При гонке откат удалит лишнюю запись.
@@ -100,45 +116,70 @@ class SessionExecution:
 
         running = replace(pending, status=Status.RUNNING, started_at=_now())
         try:
+            # При поиске не записываем снимки или координаты уже отозванного
+            # материала даже на стадии PENDING. UUID при этом остаётся занятым.
+            verified = context_guard() if context_guard is not None else None
+            if final_search is None:
+                verified = None
             with self.factory() as work:
-                if not work.requests.transition(Status.PENDING, running):
+                if not self._transition(work, Status.PENDING, running, verified):
                     return self._current(work, request.id)
                 blobs = {digest: work.contexts.get_or_create_blob(request.project_id, digest, raw)
                          for digest, raw in data.snapshots.items()}
                 fragments = tuple(replace(f, blob_id=blobs.get(f.sha256)) for f in data.fragments)
                 work.contexts.add(request.id, fragments)
                 work.commit()
-        except Exception:
-            self._finish(pending, Status.FAILED, "context_error")
+            if verified is not None:
+                stored_search = verified
+        except ContextChanged:
+            self._finish(pending, Status.FAILED, "context_changed",
+                         search_plan=final_search() if final_search else None)
             raise
+        except Exception:
+            self._finish(pending, Status.FAILED, "context_error",
+                         search_plan=final_search() if final_search else None)
+            raise
+
+        def publish_search(plan):
+            nonlocal stored_search
+            if plan is None or plan == stored_search:
+                return
+            with self.factory() as work:
+                if not work.requests.update_search(request.id, request.session_id, Status.RUNNING, plan):
+                    raise ContextChanged("Запрос больше не выполняется.")
+                work.commit()
+            stored_search = plan
 
         # Включая создание провайдера и получение полного ответа, соединение не занято.
         try:
             try:
-                response = send()
+                response = send(publish_search) if final_search is not None else send()
             finally:
                 if rate_limits:
                     running = replace(running, rate_limits=tuple(rate_limits))
             if not isinstance(response.content, str):
                 raise ValueError("Провайдер не вернул текст ответа")
+        except ContextChanged:
+            self._finish(running, Status.FAILED, "context_changed", search_plan=final_search() if final_search else None)
+            raise
         except RateLimitExceeded as exc:
-            self._finish(running, Status.FAILED, f"http_429_{exc.event.reason}")
+            self._finish(running, Status.FAILED, f"http_429_{exc.event.reason}", search_plan=final_search() if final_search else None)
             raise
         except KeyboardInterrupt:
-            self._finish(running, Status.INTERRUPTED)
+            self._finish(running, Status.INTERRUPTED, search_plan=final_search() if final_search else None)
             raise
         except Exception:
-            self._finish(running, Status.FAILED, "provider_error")
+            self._finish(running, Status.FAILED, "provider_error", search_plan=final_search() if final_search else None)
             raise
 
         try:
             policy.check_text(response.finish_reason or "", "причина завершения")
             policy.check_text(response.content, "ответ модели")
         except ValueError:
-            self._finish(running, Status.FAILED, "blocked_response")
+            self._finish(running, Status.FAILED, "blocked_response", search_plan=final_search() if final_search else None)
             raise
         if not response.content.strip():
-            self._finish(running, Status.FAILED, "empty_response", response)
+            self._finish(running, Status.FAILED, "empty_response", response, search_plan=final_search() if final_search else None)
             raise RuntimeError("Пустой ответ модели. История не изменена.")
 
         try:
@@ -148,14 +189,15 @@ class SessionExecution:
             number = history.messages[-1].sequence_number + 1 if history.messages else 1
             question = Message(uuid4(), number, "user", task, pending.created_at, request.id)
             answer = Message(uuid4(), number + 1, "assistant", response.content, final.finished_at, request.id)
+            final_metadata = final_search() if final_search else None
             with self.factory() as work:
-                if not work.requests.transition(Status.RUNNING, final):
+                if not self._transition(work, Status.RUNNING, final, final_metadata):
                     return self._current(work, request.id)
                 work.sessions.append_turn(request.session_id, request.revision,
                                           question, answer, data.selected_files)
                 work.commit()
         except Exception:
             # Прежняя транзакция уже откатилась. Поздняя ошибка не меняет конечный статус.
-            self._finish(running, Status.FAILED, "completion_error")
+            self._finish(running, Status.FAILED, "completion_error", search_plan=final_search() if final_search else None)
             raise
         return response

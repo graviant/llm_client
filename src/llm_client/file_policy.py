@@ -13,6 +13,10 @@ class FileBlocked(ValueError):
     """Файл или текст нельзя включить в запрос."""
 
 
+class ContextChanged(ValueError):
+    """Подготовленный контекст нельзя отправить после изменения источника."""
+
+
 _DIRS = {
     ".git", ".hg", ".svn", ".idea", ".vscode", "__pycache__", ".venv", "venv",
     "node_modules", "sessions", "outputs", ".ssh", ".aws", ".gnupg", ".azure",
@@ -87,6 +91,11 @@ class FilePolicy:
 
     def reason(self, path: Path, *, directory: bool = False) -> str | None:
         path = Path(os.path.abspath(path))
+        try:
+            self.check_text(str(path), "путь источника")
+        except FileBlocked:
+            # При сканировании защищённый путь пропускается без вывода имени.
+            return "возможный секрет в пути"
         if path == path.parent:
             return None
         parent = path.parent
@@ -118,10 +127,13 @@ class FilePolicy:
     def require(self, path: Path, *, directory: bool = False) -> Path:
         # Проверяем исходное имя до resolve, затем канонический путь (включая 8.3).
         original = Path(os.path.abspath(path))
+        # До диагностики с именем проверяем секреты в самом пути.
+        self.check_text(str(original), "путь источника")
         reason = self.reason(original, directory=directory)
         if reason:
             raise FileBlocked(f"Передача запрещена ({reason}): {original}")
         resolved = path.resolve()
+        self.check_text(str(resolved), "путь источника")
         if resolved != original:
             reason = self.reason(resolved, directory=directory)
             if reason:

@@ -113,7 +113,7 @@ def open_database(path: Path):
     try:
         with engine.connect() as conn:
             revision = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        if revision not in {"0001", "0002", "0003", "0004"}:
+        if revision not in {"0001", "0002", "0003", "0004", "0005"}:
             raise InputError("Версия схемы не поддерживается. Проверьте миграции Alembic")
         return create_uow_factory(create_session_factory(engine)), engine.dispose
     except SQLAlchemyError:

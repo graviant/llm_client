@@ -82,6 +82,19 @@ def describe(event: RateLimitEvent, attempts: int) -> str:
             f"Retry-After: {after} | {action}")
 
 
+_dispatch_guard: ContextVar[Callable[[], None] | None] = ContextVar("dispatch_guard", default=None)
+
+
+@contextmanager
+def guard_dispatch(callback: Callable[[], None] | None):
+    """Проверка контекста перед каждой физической попыткой текущего запроса."""
+    token = _dispatch_guard.set(callback)
+    try:
+        yield
+    finally:
+        _dispatch_guard.reset(token)
+
+
 _attempt_limit: ContextVar[int | None] = ContextVar("retry_attempt_limit", default=None)
 
 
@@ -103,6 +116,9 @@ def with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 2.0,
     if cap is not None:
         attempts = min(attempts, cap)
     for i in range(1, attempts + 1):
+        guard = _dispatch_guard.get()
+        if guard is not None:
+            guard()
         try:
             return fn()
         except APIStatusError as e:

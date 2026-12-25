@@ -261,9 +261,23 @@ class SQLRequestRepository(_Repository):
                               Tariff(**row.plan_metadata["tariff"]) if row.plan_metadata.get("tariff") else None,
                               row.plan_metadata.get("cached_tokens"))
 
+    @staticmethod
+    def _search_record(plan: e.SearchPlan) -> dict:
+        metadata = asdict(plan)
+        for decision in metadata["decisions"]:
+            for key in ("chunk_id", "file_version_id", "session_id", "message_id", "question_id"):
+                if decision[key] is not None:
+                    decision[key] = str(decision[key])
+        return metadata
+
     def reserve(self, request: e.PreparedRequest, created_at: datetime) -> tuple[e.RequestState, bool]:
         _check_parameters(request.parameters)
         metadata = asdict(request.plan_metadata)
+        if metadata["search"] is None:
+            # Прежние планы не требуют новых полей или миграции.
+            metadata.pop("search")
+        else:
+            metadata["search"] = self._search_record(request.plan_metadata.search)
         metadata.update(message_ids=[str(mid) for mid in request.plan_metadata.message_ids],
                         revision=request.revision)
         owner = sa.select(m.ChatSession.id).where(
@@ -285,13 +299,30 @@ class SQLRequestRepository(_Repository):
             raise RevisionConflict("План построен для другой ревизии")
         raise SessionBusy("Запрос уже выполняется")
 
-    def transition(self, expected: Status, state: e.RequestState) -> bool:
+    def update_search(self, request_id: UUID, session_id: UUID, expected: Status,
+                      search_plan: e.SearchPlan) -> bool:
+        """Обновляет только решения текущей попытки, не затрагивая учёт и историю."""
+        if expected not in (Status.PENDING, Status.RUNNING):
+            return False
+        value = sa.func.json(json.dumps(self._search_record(search_plan), ensure_ascii=False))
+        stmt = sa.update(m.LLMRequest).where(
+            m.LLMRequest.id == request_id, m.LLMRequest.session_id == session_id,
+            m.LLMRequest.status == expected.value).values(
+                plan_metadata=sa.func.json_set(m.LLMRequest.plan_metadata, "$.search", value))
+        return self.db.execute(stmt).rowcount == 1
+
+    def transition(self, expected: Status, state: e.RequestState, *,
+                   search_plan: e.SearchPlan | None = None) -> bool:
         failures = {Status.FAILED, Status.CANCELLED, Status.INTERRUPTED}
         allowed = {Status.PENDING: failures | {Status.RUNNING},
                    Status.RUNNING: failures | {Status.COMPLETED}}
         if state.status not in allowed.get(expected, set()):
             return False
         changes = dict(status=state.status.value)
+        metadata_parts = []
+        if search_plan is not None:
+            metadata_parts.extend(("$.search", sa.func.json(json.dumps(self._search_record(search_plan),
+                                                                        ensure_ascii=False))))
         if state.status == Status.RUNNING:
             changes["started_at"] = state.started_at or m.utc_now()
         else:
@@ -299,15 +330,14 @@ class SQLRequestRepository(_Repository):
                            finish_reason=state.finish_reason, error_code=state.error_code,
                            **{name: getattr(state.stats, name) for name in _STATS_COLUMNS})
             # Атомарное обновление JSON: чтение перед записью конфликтует у независимых транзакций.
-            metadata_parts = []
             if state.rate_limits:
                 metadata_parts.extend(("$.http_429", sa.func.json(json.dumps([asdict(item) for item in state.rate_limits]))))
             if state.cached_tokens is not None:
                 metadata_parts.extend(("$.cached_tokens", state.cached_tokens))
             if state.stats.usage_details is not None:
                 metadata_parts.extend(("$.usage_details", sa.func.json(json.dumps(state.stats.usage_details, allow_nan=False))))
-            if metadata_parts:
-                changes["plan_metadata"] = sa.func.json_set(m.LLMRequest.plan_metadata, *metadata_parts)
+        if metadata_parts:
+            changes["plan_metadata"] = sa.func.json_set(m.LLMRequest.plan_metadata, *metadata_parts)
         stmt = sa.update(m.LLMRequest).where(
             m.LLMRequest.id == state.id, m.LLMRequest.session_id == state.session_id,
             m.LLMRequest.status == expected.value).values(**changes)

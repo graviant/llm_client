@@ -1,7 +1,7 @@
 """Данные хранилища без привязки к ORM, SDK и формату файлов."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from typing import Literal
@@ -86,6 +86,80 @@ class ContextFragment:
 
 
 @dataclass(frozen=True)
+class SearchDecision:
+    """Решение по одному кандидату; не содержит исходного текста."""
+
+    chunk_id: UUID
+    included: bool
+    reason: str
+    pinned: bool = False
+    estimated_tokens: int = 0
+    source_kind: str | None = None
+    path: str | None = None
+    file_version_id: UUID | None = None
+    session_id: UUID | None = None
+    message_id: UUID | None = None
+    question_id: UUID | None = None
+    sequence_number: int | None = None
+    start_char: int | None = None
+    end_char: int | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    start_column: int | None = None
+    source_sha256: str | None = None
+    text_sha256: str | None = None
+    question_sha256: str | None = None
+    answer_sha256: str | None = None
+    split_version: str | None = None
+    historical: bool = False
+    created_at: str | None = None
+    model: str | None = None
+    finish_reason: str | None = None
+    reasons: tuple[str, ...] = ()
+    order: int | None = None
+
+    @property
+    def explanation(self) -> str:
+        return {
+            "selected": "включён по рангу и бюджету",
+            "pinned": "включён как закреплённый",
+            "excluded": "исключён пользователем",
+            "duplicate_manual": "уже покрыт ручным набором",
+            "duplicate_history": "уже покрыт полной парой истории",
+            "duplicate_text": "повтор текста другого материала",
+            "budget": "не помещается в оставшийся бюджет",
+            "unavailable": "источник изменился или недоступен",
+            "pending_verification": "проверка доступа не завершена",
+        }[self.reason]
+
+
+@dataclass(frozen=True)
+class SearchPlan:
+    """Явный выбор каналов поиска и итоговые решения без текста."""
+
+    status: str
+    fts_available: bool | None
+    all_sessions: bool
+    include_files: bool
+    include_history: bool
+    limit: int
+    decisions: tuple[SearchDecision, ...] = ()
+    message: str | None = None
+    version: str = "selection-2"
+
+    @property
+    def detailed_ids(self) -> frozenset[UUID]:
+        return frozenset(d.chunk_id for d in self.decisions if d.source_kind is not None)
+
+    def redact(self, ids, *, reason="unavailable") -> SearchPlan:
+        """Сохраняет только уже известный UUID и безопасную причину."""
+        ids = frozenset(ids)
+        return replace(self, decisions=tuple(
+            SearchDecision(d.chunk_id, False, reason, d.pinned) if d.chunk_id in ids else d
+            for d in self.decisions))
+
+
+@dataclass(frozen=True)
 class PlanMetadata:
     builder_version: str
     instruction_sha256: str
@@ -103,6 +177,7 @@ class PlanMetadata:
     history_pairs_skipped: int = 0
     tariff: Tariff | None = None
     prompt_name: str | None = None
+    search: SearchPlan | None = None
 
 
 @dataclass(frozen=True)

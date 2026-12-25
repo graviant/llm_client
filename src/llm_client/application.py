@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
@@ -16,21 +17,22 @@ from .catalog import (
 )
 from .context.history import Session
 from .execution import SessionExecution, StoredSession
-from .file_policy import FilePolicy
+from .file_policy import ContextChanged, FilePolicy
 from .json_import import ImportResult, import_json
 from .markdown import write_answer
 from .preparation import RequestData, prepare_request, request_stats
+from .retrieval import SearchRequest, current_source
 from .pricing import Tariff, calculate_cost, calculate_cost_details, load_tariff, usage_for_tariff
 from .prompt_catalog import PromptCatalog
 from .project_loader import common_root, file_label, scan_project
 from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
-from .providers.retry import describe, observe_rate_limits
+from .providers.retry import describe, guard_dispatch, observe_rate_limits
 from .reports import StatsFilter, StatsReport
 from .settings.profiles import ROOT, ModelProfile, load_profile
 from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
-from .storage.entities import StoredAnswer
+from .storage.entities import SearchPlan, StoredAnswer
 from .usage import UsageComparison, usage_record
 
 
@@ -54,6 +56,11 @@ class TaskRequest:
     preset: str | None = None
     prompt: str | None = None
     include_history: bool = True
+    search: bool = False
+    search_all_sessions: bool = False
+    search_limit: int = 20
+    search_pin: Sequence[UUID | str] = ()
+    search_exclude: Sequence[UUID | str] = ()
 
 
 @dataclass
@@ -83,6 +90,16 @@ class ContextPlan:
     context_window: int | None = None
     source_hashes: tuple[str, ...] = ()
     provider: str = "openai_compat"
+    search: SearchPlan | None = None
+    prepared_file_count: int | None = None
+
+    @property
+    def material_file_count(self) -> int:
+        """Количество подготовленных файлов сохраняется при позднем обезличивании."""
+        if self.prepared_file_count is not None:
+            return self.prepared_file_count
+        extra = {d.path for d in self.search.decisions if d.included and d.path is not None} if self.search else set()
+        return len(self.files) + len(extra)
 
     @property
     def remaining_tokens(self) -> int:
@@ -130,6 +147,7 @@ class LLMClient:
         self.base_dir = Path(base_dir).resolve()
         self._provider_factory = provider_factory
         self._uow_factory = uow_factory
+        self._external_uow = uow_factory is not None
         if database is not None and uow_factory is not None:
             raise InputError("Передайте database или uow_factory")
         self._use_database = database is not None
@@ -316,8 +334,21 @@ class LLMClient:
 
     def run(self, request: TaskRequest, *, before_send: Callable[[ContextPlan], float | None] | None = None,
             send_guard: Callable[[], float | None] | None = None) -> TaskResult | ContextPlan | RequestState:
-        if type(request.include_history) is not bool:
-            raise InputError("include_history должен быть логическим значением")
+        if any(type(value) is not bool for value in (request.include_history, request.search, request.search_all_sessions)):
+            raise InputError("Флаги истории и поиска должны быть логическими значениями")
+        if type(request.search_limit) is not int or not 1 <= request.search_limit <= 1000:
+            raise InputError("search_limit должен быть целым числом от 1 до 1000")
+        def ids(values):
+            if not isinstance(values, (tuple, list)):
+                raise InputError("Закрепления и исключения должны быть списками UUID")
+            return tuple(dict.fromkeys(parse_id(uid, "UUID фрагмента") for uid in values))
+        pinned, excluded = ids(request.search_pin), ids(request.search_exclude)
+        if set(pinned) & set(excluded):
+            raise InputError("Нельзя одновременно закрепить и исключить фрагмент")
+        if not request.search and (request.search_all_sessions or pinned or excluded or request.search_limit != 20):
+            raise InputError("Настройки поиска требуют --search")
+        if request.search_all_sessions and not request.include_history:
+            raise InputError("Поиск по диалогам требует include_history=True")
         if request.no_files and (request.project is not None or request.files or request.add):
             raise InputError('--no-files нельзя совмещать с --project, --files и --add')
         if request.task is not None and request.task_file is not None:
@@ -370,12 +401,108 @@ class LLMClient:
             self._log('[files] Файлы не читаются и не отправляются')
         else:
             files, root = self._select_files(request, list(old_files), root, policy, execution is not None)
+        search_request = None
+        if request.search:
+            stored = isinstance(session, SessionState)
+            search_request = SearchRequest(
+                self._database if stored and not self._external_uow else None,
+                self.base_dir, session.info.project_id if stored else None,
+                session.info.id if stored and not request.new_session else None, task,
+                include_files=not request.no_files, include_history=request.include_history,
+                all_sessions=request.search_all_sessions, limit=request.search_limit,
+                pinned=pinned, excluded=excluded, api_key_env=profile.api_key_env,
+            )
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
-                                      old_files, request_id, snapshots, prompt_name, request.include_history)
+                                      old_files, request_id, snapshots, prompt_name, request.include_history,
+                                      search_request)
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
             if not (request.new_session and request.dry_run):
                 plan.session_id = session.info.id
+        # Публичный план не является изменяемым хранилищем транспорта, бюджета
+        # или тарифа. Сохраняем отдельный канонический снимок до обработчиков.
+        wire = [dict(message) for message in data.messages]
+        expected_plan = deepcopy(plan)
+        canonical_search = data.metadata.search
+
+        def sanitize_search():
+            nonlocal canonical_search
+            if search_request is None or canonical_search is None:
+                return True
+            detailed = tuple(hit for hit in data.decision_hits if hit.id in canonical_search.detailed_ids)
+            validation = search_request.validate(data.verification_hits, detailed)
+            canonical_search = canonical_search.redact(validation.invalid)
+            # Обезличивание монотонно: вернувшийся доступ не возвращает
+            # подробности отозванного кандидата в текущей попытке.
+            plan.search = expected_plan.search = canonical_search
+            return validation.selected_ok
+
+        def final_search():
+            nonlocal canonical_search
+            # Ответ уже может быть получен. Не отменяем его из-за поздней
+            # правки, но проверяем разрешённость записываемых подробностей.
+            try:
+                sanitize_search()
+            except Exception:
+                # При неожиданной невозможности проверки не раскрываем
+                # сведения; успешный ответ всё равно должен сохраниться.
+                if canonical_search is not None:
+                    canonical_search = canonical_search.redact(canonical_search.detailed_ids)
+                    plan.search = expected_plan.search = canonical_search
+            return canonical_search
+
+        def verify_context():
+            try:
+                if plan != expected_plan:
+                    raise ContextChanged("План изменён")
+                if search_request is not None:
+                    latest = FilePolicy(profile.api_key_env)
+                    _, current_prompt = PromptCatalog(self.base_dir, latest).load(prompt_name)
+                    if sha256(current_prompt.encode("utf-8")).hexdigest() != data.metadata.instruction_sha256:
+                        raise ContextChanged("Инструкция изменена")
+                    if request.task is None:
+                        task_path = Path(request.task_file) if request.task_file is not None else self.base_dir / "task.md"
+                        text = latest.require(task_path).read_text("utf-8-sig").strip()
+                        latest.check_text(text, "задача")
+                        if text != task:
+                            raise ContextChanged("Задача изменена")
+                    if execution is not None:
+                        current_project, current_state, _ = execution.load(None)
+                        if Path(current_project.root_path) != root or current_state.info.revision != session.info.revision:
+                            raise ContextChanged("Проект или диалог изменился")
+                        expected = {msg.id: msg for msg in session.messages if msg.id in data.metadata.message_ids}
+                        actual = {msg.id: msg for msg in current_state.messages if msg.id in expected}
+                        if actual != expected:
+                            raise ContextChanged("История изменилась")
+                    for path, digest in data.manual_hashes:
+                        if current_source(path, profile.api_key_env).sha256 != digest:
+                            raise ContextChanged("Файл изменён")
+                    if not sanitize_search():
+                        raise ContextChanged("Поисковые материалы изменились")
+                    for path, digest in data.manual_hashes:
+                        if current_source(path, profile.api_key_env).sha256 != digest:
+                            raise ContextChanged("Файл изменён")
+                    # Повторный проход нужен, если правила были изменены
+                    # при чтении другого источника после первого прохода.
+                    if data.manual_hashes and not sanitize_search():
+                        raise ContextChanged("Поисковые материалы изменились")
+                for message in wire:
+                    FilePolicy(profile.api_key_env).check_text(message["content"], "контекст запроса")
+            except (ValueError, OSError, UnicodeError):
+                final_search()
+                raise ContextChanged("Контекст изменился или недоступен. Постройте план заново.") from None
+            return canonical_search
+
+        # Финальная проверка всего плана также необходима перед выдачей preview.
+        # В обычном ручном режиме сохраняется прежнее одно чтение исходников.
+        verify_context()
+        for index, (path, selected) in enumerate(zip(plan.files, data.selected_files or (), strict=True), 1):
+            label = file_label(path, root, index)
+            FilePolicy(profile.api_key_env).check_text(label, "метка файла")
+            old = old_files.get(path)
+            status = "новый" if old is None else ("изменён" if old != selected.sha256 else "")
+            self._log(f'[file] {label}' + (f'  ({status})' if status else ''))
+        self._log_plan(plan)
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
             return plan
@@ -394,27 +521,41 @@ class LLMClient:
                       f"профиль={plan.profile} | модель={plan.model} | режим={plan.context} | "
                       f"окно={plan.usable_context} | резерв={plan.max_output} | вход≈{plan.estimated_tokens}")
 
-        def send() -> ChatResult:
+        def send(publish_search=None) -> ChatResult:
+            def guarded():
+                verified = verify_context()
+                if publish_search is not None:
+                    publish_search(verified)
+            guarded()
             actual_profile = profile
             if send_guard is not None:
                 remaining = send_guard()
                 if remaining is not None:
                     actual_profile = replace(profile, timeout=min(profile.timeout, max(1, int(remaining))))
             with observe_rate_limits(on_limit):
-                result = self._provider_factory(actual_profile).chat(plan.messages)
+                provider = self._provider_factory(actual_profile)
+                guarded()
+                with guard_dispatch(guarded):
+                    result = provider.chat([dict(message) for message in wire])
                 result.usage = result.usage.for_endpoint(actual_profile.provider, actual_profile.model,
                                                          actual_profile.base_url)
-                result.usage = usage_for_tariff(result.usage, plan.tariff)
+                result.usage = usage_for_tariff(result.usage, data.metadata.tariff)
                 return result
 
         if isinstance(session, SessionState):
             assert execution is not None
             self._log(f'[request] UUID {request_id} | диалог {session.info.id}')
-            response = execution.execute(data, session, task, policy, send, rate_limits)
+            response = execution.execute(data, session, task, policy, send, rate_limits,
+                                         context_guard=verify_context,
+                                         final_search=final_search if search_request is not None
+                                         and search_request.database is not None else None)
             if isinstance(response, RequestState):
                 return response
         else:
             response = send()
+        # Даже если вызывающий продолжил менять переданный callback план,
+        # результат и экспорт используют снимок подготовленного запроса.
+        plan = expected_plan
         if not response.content.strip():
             raise RuntimeError(f'Пустой ответ модели: {response.finish_reason}. Сессия не изменена. '
                                'Если reason=length, увеличьте max_output в профиле.')
@@ -504,39 +645,37 @@ class LLMClient:
     def _build_plan(self, profile: ModelProfile, system_prompt: str, task: str,
                     session: Session | SessionState, send: list[Path] | None, policy: FilePolicy,
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
-                    snapshots: bool, prompt_name: str, include_history: bool) -> tuple[ContextPlan, RequestData]:
+                    snapshots: bool, prompt_name: str, include_history: bool,
+                    search_request: SearchRequest | None = None) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
         tariff = load_tariff(self.base_dir / 'config' / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
-                               policy=policy, log=self._log, prompt_name=prompt_name, include_history=include_history)
-        send = send or []
-        for index, (path, selected) in enumerate(zip(send, data.selected_files or (), strict=True), 1):
-            label = file_label(path, root, index)
-            old = old_files.get(path)
-            status = "новый" if old is None else ("изменён" if old != selected.sha256 else "")
-            self._log(f'[file] {label}' + (f'  ({status})' if status else ''))
+                               policy=policy, log=self._log, prompt_name=prompt_name, include_history=include_history,
+                               search_request=search_request)
+        send = list(send or ())
         meta = data.metadata
         costs = meta.tokens_by_section
         url = urlsplit(profile.base_url)
         endpoint = url._replace(netloc=url.netloc.rsplit('@', 1)[-1], query='', fragment='').geturl()
         plan = ContextPlan(
-            profile.name, profile.model, endpoint, data.messages, send, sum(costs.values()),
-            meta.prompt_budget, costs, context=meta.context, preset=meta.preset,
-            usable_context=meta.usable_context, max_output=meta.max_output, parameters=data.parameters,
+            profile.name, profile.model, endpoint, [dict(message) for message in data.messages], send, sum(costs.values()),
+            meta.prompt_budget, dict(costs), context=meta.context, preset=meta.preset,
+            usable_context=meta.usable_context, max_output=meta.max_output, parameters=deepcopy(data.parameters),
             history_pairs_included=meta.history_pairs_included, history_pairs_skipped=meta.history_pairs_skipped,
             history_message_ids=meta.message_ids, tariff=meta.tariff,
             prompt_name=prompt_name, instruction_sha256=meta.instruction_sha256,
             instruction_tokens=costs["system"], context_window=profile.context_window,
             source_hashes=tuple(item.sha256 for item in data.selected_files or ()), provider=profile.provider,
+            search=meta.search,
+            prepared_file_count=len({fragment.relative_path for fragment in data.fragments}),
         )
-        self._log_plan(plan)
         return plan, data
 
     def _log_plan(self, plan: ContextPlan) -> None:
         self._log(f'[request] {plan.base_url} | {plan.model} | сообщений: {len(plan.messages)} | '
-                  f'файлов: {len(plan.files)}')
+                  f'файлов: {plan.material_file_count}')
         # В журнале не показываем содержимое стоп-последовательностей.
         params = dict(plan.parameters)
         params.update(params.pop("extra_body", {}))
@@ -551,6 +690,23 @@ class LLMClient:
                   f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped}')
         self._log(f'[prompt] {plan.prompt_name} | SHA-256={plan.instruction_sha256} | '
                   f'оценка ≈{plan.instruction_tokens:,} токенов')
+        if plan.search is not None:
+            search = plan.search
+            channel = "FTS5 + имена/связи" if search.fts_available else (
+                "имена/связи" if search.status == "ready" else search.message)
+            self._log(f"[search] {channel} | включено {sum(d.included for d in search.decisions)}, "
+                      f"исключено {sum(not d.included for d in search.decisions)}")
+            if search.status == "ready" and search.message:
+                self._log(f"[search] {search.message}")
+            for decision in search.decisions:
+                origin = decision.path or (f"диалог {decision.session_id}, сообщение {decision.sequence_number}"
+                                           if decision.session_id else "")
+                coords = (f"строки {decision.start_line}-{decision.end_line}:{decision.start_column}"
+                          if decision.start_line is not None else
+                          f"символы {decision.start_char}-{decision.end_char}" if decision.start_char is not None else "")
+                self._log(f"[search] {decision.chunk_id} {origin} {coords} | {decision.explanation} "
+                          f"| ≈{decision.estimated_tokens} токенов | {', '.join(decision.reasons)}"
+                          + (f" | SHA-256={decision.source_sha256}" if decision.source_sha256 else ""))
         costs = plan.tokens_by_section
         self._log(f'[budget] инструкция ≈{costs["system"]:,}, история ≈{costs["history"]:,}, '
                   f'материалы ≈{costs["materials"]:,}, задача ≈{costs["task"]:,}, '
@@ -581,6 +737,6 @@ class LLMClient:
     def _export(self, plan: ContextPlan, res: ChatResult, stamp: str) -> Path:
         out = self.base_dir / 'outputs' / f'answer_{stamp}.md'
         answer = StoredAnswer(plan.profile, plan.model, res.content, res.finish_reason,
-                              request_stats(res, plan.tariff), len(plan.files), plan.estimated_tokens,
+                              request_stats(res, plan.tariff), plan.material_file_count, plan.estimated_tokens,
                               plan.tariff, res.usage.cached)
         return write_answer(out, answer, elapsed_seconds=res.elapsed if plan.session_id is None else None)

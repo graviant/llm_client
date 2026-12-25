@@ -257,3 +257,31 @@ class WorkflowAttempt(Record, Base):
     actual_tokens: Mapped[int | None] = mapped_column(sa.BigInteger)
     actual_cost: Mapped[int | None] = mapped_column(sa.BigInteger)
     error_code: Mapped[str | None]
+
+
+class SearchChunk(Record, Base):
+    __tablename__ = "search_chunks"
+    __table_args__ = (
+        sa.UniqueConstraint("file_version_id", "position"),
+        sa.UniqueConstraint("message_id", "position"),
+        sa.CheckConstraint("(file_version_id IS NULL) <> (message_id IS NULL)", name="ck_search_source"),
+        sa.CheckConstraint("position >= 0 AND start_char >= 0 AND end_char > start_char", name="ck_search_chars"),
+        sa.CheckConstraint(
+            "(file_version_id IS NOT NULL AND start_line IS NOT NULL AND end_line IS NOT NULL AND "
+            "start_column IS NOT NULL AND start_line >= 1 AND end_line >= start_line AND start_column >= 1) OR "
+            "(message_id IS NOT NULL AND start_line IS NULL AND end_line IS NULL AND start_column IS NULL)",
+            name="ck_search_lines"),
+        sa.CheckConstraint("length(text_sha256) = 64", name="ck_search_hash"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("projects.id"), index=True)
+    file_version_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("file_versions.id", ondelete="CASCADE"))
+    message_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("messages.id", ondelete="CASCADE"))
+    split_version: Mapped[str]
+    position: Mapped[int]
+    start_char: Mapped[int]
+    end_char: Mapped[int]
+    start_line: Mapped[int | None]
+    end_line: Mapped[int | None]
+    start_column: Mapped[int | None]
+    text_sha256: Mapped[str] = mapped_column(sa.String(64))
+    chunk_metadata: Mapped[dict] = mapped_column(json_type)

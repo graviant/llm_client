@@ -166,6 +166,51 @@ def index_files(project_id: UUID = typer.Option(...), database: Path = DEFAULT_D
         raise typer.BadParameter(str(exc)) from None
 
 
+@app.command("search-index")
+def update_search_index(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
+                        session_id: Optional[UUID] = None, all_sessions: bool = False,
+                        force: bool = False):
+    """Обновить координаты поисковых фрагментов без сохранения текста."""
+    from llm_client.search_index import SearchIndex
+    try:
+        with SearchIndex(database) as index:
+            result = index.refresh(project_id, session_id=session_id, all_sessions=all_sessions, force=force)
+        typer.echo(f"Добавлено {result.added}, без изменений {result.unchanged}, удалено {result.removed}")
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("search")
+def search(query: str, project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
+           session_id: Optional[UUID] = None, all_sessions: bool = False,
+           limit: int = 20, show_text: bool = False):
+    """Локальный поиск отдельно от запроса к модели."""
+    from llm_client.search_index import SearchIndex
+    try:
+        with SearchIndex(database) as index:
+            result = index.search(project_id, query, session_id=session_id, all_sessions=all_sessions, limit=limit)
+        typer.echo("FTS5 + BM25" if result.fts_available else "FTS5 недоступен: имена и связи")
+        for hit in result.hits:
+            if hit.path is not None:
+                source = f"{hit.path}:{hit.start_line}-{hit.end_line}:{hit.start_column}"
+            else:
+                source = (f"Диалог {hit.session_id}, сообщение {hit.sequence_number} {hit.role} (история), "
+                          f"символы {hit.start_char}-{hit.end_char}, {hit.created_at.isoformat()}, "
+                          f"модель {hit.model or 'неизвестна'}, завершение {hit.finish_reason or 'неизвестно'}")
+            typer.echo(f"{hit.id} | {source} SHA-256={hit.source_sha256} ~{hit.estimated_tokens} токенов")
+            typer.echo("; ".join(hit.reasons))
+            if hit.heading:
+                typer.echo(f"Раздел: {hit.heading}")
+            if hit.warning:
+                typer.echo(hit.warning)
+            if show_text:
+                if hit.question:
+                    typer.echo(f"Вопрос: {hit.question}")
+                typer.echo(hit.text)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
 @app.command("stats")
 def stats(
     database: Path = typer.Option(DEFAULT_DATABASE, help="Существующая база SQLite"),

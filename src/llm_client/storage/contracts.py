@@ -10,7 +10,7 @@ from uuid import UUID
 from ..reports import StatsFilter, StatsReport
 from .entities import (
     ContextFragment, Message, PreparedRequest, Project, RequestState,
-    RequestStatus, SelectedFile, SessionInfo, SessionState, StoredAnswer,
+    RequestStatus, SearchPlan, SelectedFile, SessionInfo, SessionState, StoredAnswer,
 )
 
 
@@ -61,7 +61,12 @@ class RequestRepository(Protocol):
         """Проверить ревизию и занятость. При повторе UUID вернуть запись и False."""
         ...
 
-    def transition(self, expected: RequestStatus, state: RequestState) -> bool:
+    def update_search(self, request_id: UUID, session_id: UUID, expected: RequestStatus,
+                      search_plan: SearchPlan) -> bool:
+        """Обновить поисковые решения текущей попытки при совпадении статуса."""
+        ...
+    def transition(self, expected: RequestStatus, state: RequestState, *,
+                   search_plan: SearchPlan | None = None) -> bool:
         """Изменить статус только при совпадении текущего с expected."""
         ...
 

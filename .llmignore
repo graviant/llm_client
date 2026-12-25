@@ -16,3 +16,9 @@ logs/
 *.egg-info/
 build/
 dist/
+
+# Фиксированный корпус и JSON-результаты эталона не должны индексироваться
+# как ещё одна версия реальных исходников или попадать в запрос модели.
+/tests/fixtures/rag_070.json
+/docs/RAG_070_BASELINE.json
+rag_070_result.json

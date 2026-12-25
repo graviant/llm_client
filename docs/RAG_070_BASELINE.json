@@ -1,0 +1,1003 @@
+{
+  "version": "rag-070-1",
+  "fixture_sha256": "5c34c40d80a1c3635cdef39145a3cfdf0763328a5804881a08eea94574684a60",
+  "python": "3.12.10",
+  "sqlite": "3.49.1",
+  "platform": "Windows",
+  "native_fts": true,
+  "repeats": 3,
+  "budget": 6144,
+  "reserve": 1024,
+  "safety": 1.0,
+  "limit": 20,
+  "corpus": {
+    "files": 32,
+    "bytes": 171018,
+    "indexed_chunks": 426,
+    "all_manual_material_tokens": 45719,
+    "index_ms": 790.61,
+    "tokenizer": "cl100k_base"
+  },
+  "summary": {
+    "fts/ru": {
+      "tasks": 5,
+      "evidence_total": 19,
+      "recall_counts": {
+        "1": 2,
+        "5": 3,
+        "10": 3,
+        "20": 5
+      },
+      "complete_top20": 1,
+      "delivered": 3,
+      "complete_context": 1,
+      "reasons": {
+        "candidate_limit": 8,
+        "not_ranked": 6,
+        "budget": 2,
+        "delivered": 3
+      },
+      "precision_top20": 0.052083,
+      "mean_reciprocal_rank": 0.411765,
+      "search_median_of_query_medians_ms": 422.17,
+      "preview_median_of_query_medians_ms": 895.65
+    },
+    "fts/exact": {
+      "tasks": 5,
+      "evidence_total": 19,
+      "recall_counts": {
+        "1": 4,
+        "5": 12,
+        "10": 16,
+        "20": 16
+      },
+      "complete_top20": 2,
+      "delivered": 16,
+      "complete_context": 2,
+      "reasons": {
+        "delivered": 16,
+        "candidate_limit": 3
+      },
+      "precision_top20": 0.222222,
+      "mean_reciprocal_rank": 0.833333,
+      "search_median_of_query_medians_ms": 413.49,
+      "preview_median_of_query_medians_ms": 879.99
+    },
+    "no_fts/ru": {
+      "tasks": 5,
+      "evidence_total": 19,
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "complete_top20": 0,
+      "delivered": 0,
+      "complete_context": 0,
+      "reasons": {
+        "fts_missing": 13,
+        "not_ranked": 6
+      },
+      "precision_top20": 0.0,
+      "mean_reciprocal_rank": 0.0,
+      "search_median_of_query_medians_ms": 419.18,
+      "preview_median_of_query_medians_ms": 429.31
+    },
+    "no_fts/exact": {
+      "tasks": 5,
+      "evidence_total": 19,
+      "recall_counts": {
+        "1": 2,
+        "5": 11,
+        "10": 15,
+        "20": 17
+      },
+      "complete_top20": 3,
+      "delivered": 17,
+      "complete_context": 3,
+      "reasons": {
+        "delivered": 17,
+        "fts_missing": 2
+      },
+      "precision_top20": 0.261538,
+      "mean_reciprocal_rank": 0.65,
+      "search_median_of_query_medians_ms": 392.85,
+      "preview_median_of_query_medians_ms": 868.12
+    }
+  },
+  "runs": [
+    {
+      "case": "history",
+      "variant": "ru",
+      "query": "Почему при смене модели исчезают старые сообщения? Как обрезается история и проверяется граница бюджета?",
+      "fts": true,
+      "evidence_total": 8,
+      "full_matches": 97,
+      "evidence_ranks": {
+        "pair": 92,
+        "wrapper": 87,
+        "caller": 37,
+        "budget": 83,
+        "profile": null,
+        "test_trim": null,
+        "test_fit": null,
+        "test_tail": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 20,
+      "delivered": {
+        "pair": "candidate_limit",
+        "wrapper": "candidate_limit",
+        "caller": "candidate_limit",
+        "budget": "candidate_limit",
+        "profile": "not_ranked",
+        "test_trim": "not_ranked",
+        "test_fit": "not_ranked",
+        "test_tail": "not_ranked"
+      },
+      "estimated_tokens": 5687,
+      "remaining_tokens": 457,
+      "included_fragments": 11,
+      "search": {
+        "median_ms": 431.68,
+        "min_ms": 400.43,
+        "max_ms": 433.56,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 913.63,
+        "min_ms": 884.89,
+        "max_ms": 921.31,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "history",
+      "variant": "exact",
+      "query": "select_history_pairs trim_history build_messages prepare_request ModelProfile.prompt_budget test_trim_keeps_recent_pairs_and_question test_mandatory_sections_fit_and_history_trimmed_in_pairs test_history_stops_at_first_pair_that_does_not_fit prompt_budget",
+      "fts": true,
+      "evidence_total": 8,
+      "full_matches": 49,
+      "evidence_ranks": {
+        "pair": 7,
+        "wrapper": 2,
+        "caller": 24,
+        "budget": 6,
+        "profile": 1,
+        "test_trim": 3,
+        "test_fit": 5,
+        "test_tail": 4
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 5,
+        "10": 7,
+        "20": 7
+      },
+      "relevant_top20": 7,
+      "candidates": 20,
+      "delivered": {
+        "pair": "delivered",
+        "wrapper": "delivered",
+        "caller": "candidate_limit",
+        "budget": "delivered",
+        "profile": "delivered",
+        "test_trim": "delivered",
+        "test_fit": "delivered",
+        "test_tail": "delivered"
+      },
+      "estimated_tokens": 3327,
+      "remaining_tokens": 2817,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 422.35,
+        "min_ms": 395.66,
+        "max_ms": 426.32,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 927.61,
+        "min_ms": 826.27,
+        "max_ms": 953.27,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "overflow",
+      "variant": "ru",
+      "query": "Почему запрос не отправляется, если обязательный набор не помещается? Где указано превышение бюджета?",
+      "fts": true,
+      "evidence_total": 4,
+      "full_matches": 42,
+      "evidence_ranks": {
+        "budget": 34,
+        "deficit": 18,
+        "test": 17,
+        "test_exact": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 20,
+      "delivered": {
+        "budget": "candidate_limit",
+        "deficit": "budget",
+        "test": "budget",
+        "test_exact": "not_ranked"
+      },
+      "estimated_tokens": 6126,
+      "remaining_tokens": 18,
+      "included_fragments": 7,
+      "search": {
+        "median_ms": 401.9,
+        "min_ms": 401.27,
+        "max_ms": 411.74,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 931.67,
+        "min_ms": 927.68,
+        "max_ms": 955.87,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "overflow",
+      "variant": "exact",
+      "query": "prepare_request build_messages test_overflow_details_no_dispatch test_exact_budget_and_overflow max_tokens",
+      "fts": true,
+      "evidence_total": 4,
+      "full_matches": 41,
+      "evidence_ranks": {
+        "budget": 2,
+        "deficit": 21,
+        "test": 1,
+        "test_exact": 3
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 3,
+        "10": 3,
+        "20": 3
+      },
+      "relevant_top20": 3,
+      "candidates": 20,
+      "delivered": {
+        "budget": "delivered",
+        "deficit": "candidate_limit",
+        "test": "delivered",
+        "test_exact": "delivered"
+      },
+      "estimated_tokens": 4234,
+      "remaining_tokens": 1910,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 413.49,
+        "min_ms": 402.49,
+        "max_ms": 435.82,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 917.94,
+        "min_ms": 880.86,
+        "max_ms": 1003.86,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "fts",
+      "variant": "ru",
+      "query": "Почему локальный текстовый поиск не работает без расширения SQLite, но остаются имена и связи?",
+      "fts": true,
+      "evidence_total": 2,
+      "full_matches": 84,
+      "evidence_ranks": {
+        "fallback": 27,
+        "rank": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 20,
+      "delivered": {
+        "fallback": "candidate_limit",
+        "rank": "not_ranked"
+      },
+      "estimated_tokens": 6021,
+      "remaining_tokens": 123,
+      "included_fragments": 18,
+      "search": {
+        "median_ms": 443.99,
+        "min_ms": 396.18,
+        "max_ms": 471.41,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 891.45,
+        "min_ms": 877.84,
+        "max_ms": 921.38,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "fts",
+      "variant": "exact",
+      "query": "_fts _rank fts5 bm25",
+      "fts": true,
+      "evidence_total": 2,
+      "full_matches": 10,
+      "evidence_ranks": {
+        "fallback": 1,
+        "rank": 2
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 2,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 10,
+      "delivered": {
+        "fallback": "delivered",
+        "rank": "delivered"
+      },
+      "estimated_tokens": 4535,
+      "remaining_tokens": 1609,
+      "included_fragments": 10,
+      "search": {
+        "median_ms": 430.34,
+        "min_ms": 394.51,
+        "max_ms": 486.87,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 873.97,
+        "min_ms": 869.91,
+        "max_ms": 883.0,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "limit",
+      "variant": "ru",
+      "query": "Почему исключение первого результата не подгружает следующий? Где ограничение кандидатов?",
+      "fts": true,
+      "evidence_total": 3,
+      "full_matches": 67,
+      "evidence_ranks": {
+        "cap": 60,
+        "exclude": 67,
+        "contract": 1
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 1,
+        "10": 1,
+        "20": 1
+      },
+      "relevant_top20": 1,
+      "candidates": 20,
+      "delivered": {
+        "cap": "candidate_limit",
+        "exclude": "candidate_limit",
+        "contract": "delivered"
+      },
+      "estimated_tokens": 3339,
+      "remaining_tokens": 2805,
+      "included_fragments": 20,
+      "search": {
+        "median_ms": 415.58,
+        "min_ms": 406.36,
+        "max_ms": 433.77,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 895.65,
+        "min_ms": 865.41,
+        "max_ms": 920.66,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "limit",
+      "variant": "exact",
+      "query": "search_limit SearchIndex.search prepare_retrieval excluded",
+      "fts": true,
+      "evidence_total": 3,
+      "full_matches": 122,
+      "evidence_ranks": {
+        "cap": 7,
+        "exclude": 6,
+        "contract": 22
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 20,
+      "delivered": {
+        "cap": "delivered",
+        "exclude": "delivered",
+        "contract": "candidate_limit"
+      },
+      "estimated_tokens": 6109,
+      "remaining_tokens": 35,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 397.41,
+        "min_ms": 396.76,
+        "max_ms": 429.07,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 879.99,
+        "min_ms": 879.2,
+        "max_ms": 887.52,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "past",
+      "variant": "ru",
+      "query": "Как повторить выгрузку отчёта после сбоя, если ответ уже записан?",
+      "fts": true,
+      "evidence_total": 2,
+      "full_matches": 16,
+      "evidence_ranks": {
+        "doc": 2,
+        "answer": 1
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 2,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 16,
+      "delivered": {
+        "doc": "delivered",
+        "answer": "delivered"
+      },
+      "estimated_tokens": 5892,
+      "remaining_tokens": 252,
+      "included_fragments": 15,
+      "search": {
+        "median_ms": 422.17,
+        "min_ms": 397.22,
+        "max_ms": 460.3,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 885.62,
+        "min_ms": 884.43,
+        "max_ms": 912.94,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "past",
+      "variant": "exact",
+      "query": "export_resume report_resume_marker",
+      "fts": true,
+      "evidence_total": 2,
+      "full_matches": 2,
+      "evidence_ranks": {
+        "doc": 1,
+        "answer": 2
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 2,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 2,
+      "delivered": {
+        "doc": "delivered",
+        "answer": "delivered"
+      },
+      "estimated_tokens": 579,
+      "remaining_tokens": 5565,
+      "included_fragments": 2,
+      "search": {
+        "median_ms": 394.05,
+        "min_ms": 393.8,
+        "max_ms": 394.87,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 837.52,
+        "min_ms": 834.8,
+        "max_ms": 838.41,
+        "n": 3
+      },
+      "mode": "fts"
+    },
+    {
+      "case": "history",
+      "variant": "ru",
+      "query": "Почему при смене модели исчезают старые сообщения? Как обрезается история и проверяется граница бюджета?",
+      "fts": false,
+      "evidence_total": 8,
+      "full_matches": 0,
+      "evidence_ranks": {
+        "pair": null,
+        "wrapper": null,
+        "caller": null,
+        "budget": null,
+        "profile": null,
+        "test_trim": null,
+        "test_fit": null,
+        "test_tail": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 0,
+      "delivered": {
+        "pair": "fts_missing",
+        "wrapper": "fts_missing",
+        "caller": "fts_missing",
+        "budget": "fts_missing",
+        "profile": "not_ranked",
+        "test_trim": "not_ranked",
+        "test_fit": "not_ranked",
+        "test_tail": "not_ranked"
+      },
+      "estimated_tokens": 135,
+      "remaining_tokens": 6009,
+      "included_fragments": 0,
+      "search": {
+        "median_ms": 419.18,
+        "min_ms": 391.35,
+        "max_ms": 422.07,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 402.89,
+        "min_ms": 401.05,
+        "max_ms": 410.54,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "history",
+      "variant": "exact",
+      "query": "select_history_pairs trim_history build_messages prepare_request ModelProfile.prompt_budget test_trim_keeps_recent_pairs_and_question test_mandatory_sections_fit_and_history_trimmed_in_pairs test_history_stops_at_first_pair_that_does_not_fit prompt_budget",
+      "fts": false,
+      "evidence_total": 8,
+      "full_matches": 38,
+      "evidence_ranks": {
+        "pair": 2,
+        "wrapper": 3,
+        "caller": 18,
+        "budget": 4,
+        "profile": 5,
+        "test_trim": 6,
+        "test_fit": 7,
+        "test_tail": 8
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 4,
+        "10": 7,
+        "20": 8
+      },
+      "relevant_top20": 8,
+      "candidates": 20,
+      "delivered": {
+        "pair": "delivered",
+        "wrapper": "delivered",
+        "caller": "delivered",
+        "budget": "delivered",
+        "profile": "delivered",
+        "test_trim": "delivered",
+        "test_fit": "delivered",
+        "test_tail": "delivered"
+      },
+      "estimated_tokens": 4586,
+      "remaining_tokens": 1558,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 392.85,
+        "min_ms": 389.48,
+        "max_ms": 429.03,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 884.4,
+        "min_ms": 860.26,
+        "max_ms": 905.62,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "overflow",
+      "variant": "ru",
+      "query": "Почему запрос не отправляется, если обязательный набор не помещается? Где указано превышение бюджета?",
+      "fts": false,
+      "evidence_total": 4,
+      "full_matches": 0,
+      "evidence_ranks": {
+        "budget": null,
+        "deficit": null,
+        "test": null,
+        "test_exact": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 0,
+      "delivered": {
+        "budget": "fts_missing",
+        "deficit": "fts_missing",
+        "test": "fts_missing",
+        "test_exact": "not_ranked"
+      },
+      "estimated_tokens": 129,
+      "remaining_tokens": 6015,
+      "included_fragments": 0,
+      "search": {
+        "median_ms": 388.64,
+        "min_ms": 388.35,
+        "max_ms": 393.67,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 430.3,
+        "min_ms": 403.75,
+        "max_ms": 433.38,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "overflow",
+      "variant": "exact",
+      "query": "prepare_request build_messages test_overflow_details_no_dispatch test_exact_budget_and_overflow max_tokens",
+      "fts": false,
+      "evidence_total": 4,
+      "full_matches": 37,
+      "evidence_ranks": {
+        "budget": 2,
+        "deficit": 14,
+        "test": 3,
+        "test_exact": 4
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 3,
+        "10": 3,
+        "20": 4
+      },
+      "relevant_top20": 4,
+      "candidates": 20,
+      "delivered": {
+        "budget": "delivered",
+        "deficit": "delivered",
+        "test": "delivered",
+        "test_exact": "delivered"
+      },
+      "estimated_tokens": 5250,
+      "remaining_tokens": 894,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 418.23,
+        "min_ms": 396.36,
+        "max_ms": 424.62,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 870.75,
+        "min_ms": 818.2,
+        "max_ms": 898.82,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "fts",
+      "variant": "ru",
+      "query": "Почему локальный текстовый поиск не работает без расширения SQLite, но остаются имена и связи?",
+      "fts": false,
+      "evidence_total": 2,
+      "full_matches": 0,
+      "evidence_ranks": {
+        "fallback": null,
+        "rank": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 0,
+      "delivered": {
+        "fallback": "fts_missing",
+        "rank": "not_ranked"
+      },
+      "estimated_tokens": 127,
+      "remaining_tokens": 6017,
+      "included_fragments": 0,
+      "search": {
+        "median_ms": 421.73,
+        "min_ms": 397.07,
+        "max_ms": 426.3,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 429.31,
+        "min_ms": 398.51,
+        "max_ms": 434.04,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "fts",
+      "variant": "exact",
+      "query": "_fts _rank fts5 bm25",
+      "fts": false,
+      "evidence_total": 2,
+      "full_matches": 4,
+      "evidence_ranks": {
+        "fallback": 1,
+        "rank": 2
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 2,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 4,
+      "delivered": {
+        "fallback": "delivered",
+        "rank": "delivered"
+      },
+      "estimated_tokens": 2622,
+      "remaining_tokens": 3522,
+      "included_fragments": 4,
+      "search": {
+        "median_ms": 400.3,
+        "min_ms": 390.24,
+        "max_ms": 420.42,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 836.18,
+        "min_ms": 835.17,
+        "max_ms": 849.22,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "limit",
+      "variant": "ru",
+      "query": "Почему исключение первого результата не подгружает следующий? Где ограничение кандидатов?",
+      "fts": false,
+      "evidence_total": 3,
+      "full_matches": 0,
+      "evidence_ranks": {
+        "cap": null,
+        "exclude": null,
+        "contract": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 0,
+      "delivered": {
+        "cap": "fts_missing",
+        "exclude": "fts_missing",
+        "contract": "fts_missing"
+      },
+      "estimated_tokens": 126,
+      "remaining_tokens": 6018,
+      "included_fragments": 0,
+      "search": {
+        "median_ms": 420.71,
+        "min_ms": 417.63,
+        "max_ms": 429.81,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 398.45,
+        "min_ms": 395.68,
+        "max_ms": 402.8,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "limit",
+      "variant": "exact",
+      "query": "search_limit SearchIndex.search prepare_retrieval excluded",
+      "fts": false,
+      "evidence_total": 3,
+      "full_matches": 21,
+      "evidence_ranks": {
+        "cap": 7,
+        "exclude": 4,
+        "contract": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 1,
+        "10": 2,
+        "20": 2
+      },
+      "relevant_top20": 2,
+      "candidates": 20,
+      "delivered": {
+        "cap": "delivered",
+        "exclude": "delivered",
+        "contract": "fts_missing"
+      },
+      "estimated_tokens": 5986,
+      "remaining_tokens": 158,
+      "included_fragments": 19,
+      "search": {
+        "median_ms": 390.98,
+        "min_ms": 389.3,
+        "max_ms": 419.81,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 868.12,
+        "min_ms": 867.31,
+        "max_ms": 930.64,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "past",
+      "variant": "ru",
+      "query": "Как повторить выгрузку отчёта после сбоя, если ответ уже записан?",
+      "fts": false,
+      "evidence_total": 2,
+      "full_matches": 0,
+      "evidence_ranks": {
+        "doc": null,
+        "answer": null
+      },
+      "recall_counts": {
+        "1": 0,
+        "5": 0,
+        "10": 0,
+        "20": 0
+      },
+      "relevant_top20": 0,
+      "candidates": 0,
+      "delivered": {
+        "doc": "fts_missing",
+        "answer": "fts_missing"
+      },
+      "estimated_tokens": 114,
+      "remaining_tokens": 6030,
+      "included_fragments": 0,
+      "search": {
+        "median_ms": 389.24,
+        "min_ms": 388.15,
+        "max_ms": 446.12,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 449.15,
+        "min_ms": 403.63,
+        "max_ms": 536.25,
+        "n": 3
+      },
+      "mode": "no_fts"
+    },
+    {
+      "case": "past",
+      "variant": "exact",
+      "query": "export_resume report_resume_marker",
+      "fts": false,
+      "evidence_total": 2,
+      "full_matches": 1,
+      "evidence_ranks": {
+        "doc": 1,
+        "answer": null
+      },
+      "recall_counts": {
+        "1": 1,
+        "5": 1,
+        "10": 1,
+        "20": 1
+      },
+      "relevant_top20": 1,
+      "candidates": 1,
+      "delivered": {
+        "doc": "delivered",
+        "answer": "fts_missing"
+      },
+      "estimated_tokens": 336,
+      "remaining_tokens": 5808,
+      "included_fragments": 1,
+      "search": {
+        "median_ms": 389.36,
+        "min_ms": 386.95,
+        "max_ms": 444.15,
+        "n": 3
+      },
+      "preview": {
+        "median_ms": 834.54,
+        "min_ms": 831.57,
+        "max_ms": 854.23,
+        "n": 3
+      },
+      "mode": "no_fts"
+    }
+  ],
+  "controls": {
+    "fts": {
+      "targeted_pinned_evidence": 8,
+      "pinned_estimated_tokens": 3238,
+      "b07_limit1_included": 0,
+      "b07_limit2_second": true,
+      "mandatory_tokens": 1075,
+      "insufficient_budget": 1068,
+      "overflow": 7
+    },
+    "no_fts": {
+      "targeted_pinned_evidence": 8,
+      "pinned_estimated_tokens": 3037,
+      "b07_limit1_included": 0,
+      "b07_limit2_second": true,
+      "mandatory_tokens": 1075,
+      "insufficient_budget": 1068,
+      "overflow": 7
+    }
+  }
+}

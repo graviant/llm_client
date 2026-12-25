@@ -112,6 +112,21 @@ class _Scope:
         return self.parent.resolve(name, position if self.kind in {"class", "comprehension"} else None) if self.parent is not None else None
 
 
+def _import_targets(node, package):
+    """Имена целей импорта для индекса и координат поиска."""
+    if isinstance(node, ast.Import):
+        return tuple(alias.name for alias in node.names)
+    prefix = node.module or ""
+    if node.level:
+        parts = package.split(".") if package else []
+        if node.level > len(parts):
+            prefix = "." * node.level + prefix
+        else:
+            prefix = ".".join(parts[:len(parts) - node.level + 1] + ([prefix] if prefix else []))
+    return tuple(prefix + alias.name if prefix.endswith(".") else
+                 f"{prefix}.{alias.name}" if prefix else alias.name for alias in node.names)
+
+
 class _Python(ast.NodeVisitor):
     def __init__(self, path: str):
         self.module = _module(path)
@@ -136,21 +151,13 @@ class _Python(ast.NodeVisitor):
         return old
 
     def visit_Import(self, node):
-        for alias in node.names:
+        for alias, target in zip(node.names, _import_targets(node, self.package)):
             first = alias.name.split(".")[0]
-            self.scope.bind(alias.asname or first, alias.name if alias.asname else first, node.lineno, node.col_offset)
-            self._dep(node, "import", alias.name)
+            self.scope.bind(alias.asname or first, target if alias.asname else first, node.lineno, node.col_offset)
+            self._dep(node, "import", target)
 
     def visit_ImportFrom(self, node):
-        prefix = node.module or ""
-        if node.level:
-            parts = self.package.split(".") if self.package else []
-            if node.level > len(parts):
-                prefix = "." * node.level + prefix
-            else:
-                prefix = ".".join(parts[:len(parts) - node.level + 1] + ([prefix] if prefix else []))
-        for alias in node.names:
-            target = prefix + alias.name if prefix.endswith(".") else f"{prefix}.{alias.name}" if prefix else alias.name
+        for alias, target in zip(node.names, _import_targets(node, self.package)):
             if alias.name == "*":
                 self.scope.wildcard = True
             else:
@@ -380,16 +387,16 @@ class CodeIndex:
                           .order_by(m.ProjectFile.relative_path)).all()
 
     @staticmethod
-    def _read(root, path):
+    def _read(root, path, *, api_key_env=None):
         # Не переносим кеш .llmignore со стадии scan и между файлами.
         try:
-            policy = FilePolicy()
+            policy = FilePolicy(api_key_env)
             checked = policy.require(path)
             if not checked.is_relative_to(root):
                 return None
             source = read_source(checked, policy=policy)
             # Правила и ссылки могли измениться, пока читались байты.
-            latest = FilePolicy()
+            latest = FilePolicy(api_key_env)
             resolved = latest.require(path)
             if resolved != source.path or not resolved.is_relative_to(root):
                 return None
