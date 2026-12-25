@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field, fields
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -129,8 +130,8 @@ class ModelProfile:
 _FIELDS = {f.name for f in fields(ModelProfile)}
 
 
-def _read(path: Path) -> dict:
-    data = yaml.safe_load(path.read_text("utf-8-sig"))
+def _parse_profiles(text: str, path: Path) -> dict:
+    data = yaml.safe_load(text)
     if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
         raise ValueError(f"{path}: ожидается словарь profiles")
     for section in ("profiles", "presets"):
@@ -142,9 +143,77 @@ def _read(path: Path) -> dict:
     return data
 
 
+def _read(path: Path) -> dict:
+    return _parse_profiles(path.read_text("utf-8-sig"), path)
+
+
 def list_profiles(path: Path = MODELS_YAML) -> tuple[str | None, list[str]]:
     data = _read(path)
     return data.get("default"), list(data.get("profiles", {}))
+
+
+class IndexKeyPolicy:
+    """Разрешает имена ключей из действующей конфигурации клиента, не хранит значения."""
+
+    def __init__(self, base_dir: Path, api_key_env=None):
+        self.base = Path(base_dir).resolve()
+        self.set_explicit(api_key_env)
+        self._seen_config = False
+        self._cache = None
+
+    def set_explicit(self, names):
+        # Меняется только явная часть. Известная доверенная конфигурация
+        # остаётся обязательной, даже если вызывающий убрал все явные имена.
+        self.explicit = names if isinstance(names, str) else tuple(names or ())
+
+    def names(self):
+        path = self.base / "config" / "models.yaml"
+        explicit = self.explicit
+        try:
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                # Клиент может работать без файла профилей с самого начала.
+                # Исчезновение уже известной политики нельзя понимать как снятие запретов.
+                if self._seen_config:
+                    raise ValueError
+                raw = None
+            else:
+                self._seen_config = True
+            # mtime и размер не отличают две разные конфигурации. Читаем байты
+            # заново; однократный кеш разбора хранит только хеш и имена переменных.
+            digest = sha256(raw).digest() if raw is not None else None
+            cached = self._cache
+            if cached is not None and cached[:2] == (digest, explicit):
+                return cached[2]
+            keys = [explicit] if isinstance(explicit, str) else list(explicit)
+            if raw is not None:
+                profiles = _parse_profiles(raw.decode("utf-8-sig"), path)["profiles"]
+                keys.extend(p.get("api_key_env") for p in profiles.values())
+            if any(k is not None and (not isinstance(k, str) or not k.strip()) for k in keys):
+                raise ValueError
+            names = tuple(dict.fromkeys(k for k in keys if k is not None))
+            if names:
+                load_dotenv(self.base / ".env", override=False)
+        except (OSError, UnicodeError, yaml.YAMLError, ValueError):
+            # Исключение парсера может включать содержимое конфигурации.
+            raise ValueError("Не удалось прочитать политику ключей для локального индекса.") from None
+        result = explicit if isinstance(explicit, str) and names == (explicit,) else names
+        self._cache = digest, explicit, result
+        return result
+
+    def ensure_current(self, snapshot):
+        """Не публикуем результаты, полученные при иной политике внутри операции."""
+        def as_set(names):
+            return {names} if isinstance(names, str) else set(names)
+
+        if as_set(self.names()) != as_set(snapshot):
+            raise ValueError("Политика ключей изменилась во время операции. Повторите операцию.")
+
+
+def index_key_env(base_dir: Path, api_key_env=None):
+    """Имена ключей для разовой проверки без хранения состояния индексатора."""
+    return IndexKeyPolicy(base_dir, api_key_env).names()
 
 
 def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,

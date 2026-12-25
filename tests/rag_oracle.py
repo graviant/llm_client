@@ -42,6 +42,10 @@ def verify_hits(index, spec, result):
         for field in ("start_char", "end_char", "start_line", "end_line", "start_column", "text_sha256"):
             require(getattr(h,field) == getattr(chunk,field), f"координаты фрагмента: {field}")
         if file is not None:
+            # Флаг старого объекта SearchHit не доказывает актуальность
+            # строки SQLite в момент независимой проверки.
+            require(version is not None and version.is_current is True,
+                    "актуальность версии файла в SQLite")
             require(h.path == file.relative_path and h.path in spec["files"]
                     and file.project_id == PID and version.id == h.file_version_id
                     and version.sha256 == spec["file_sha256"][h.path], "версия файла")
@@ -90,6 +94,24 @@ def lines(text):
 
 def numbered(text, first):
     return "\n".join(f"{n} | {s}" for n,s in enumerate(lines(text), first))
+
+
+def covered_by_manual(hit, name, text, pinned):
+    # Сравниваем видимые целые строки, а не произвольную подстроку.
+    # Файл с другим путём покрывает только необязательный фрагмент.
+    if hit.path is None:
+        return False
+    if hit.path == name:
+        return True
+    if pinned:
+        return False
+    if hit.source_sha256 == digest(text):
+        return True
+    fragment = lines(hit.text)
+    body = lines(text)
+    return (hit.start_column == 1 and bool("\n".join(fragment))
+            and any(body[i:i+len(fragment)] == fragment
+                    for i in range(len(body)-len(fragment)+1)))
 
 
 def block(hit):
@@ -159,15 +181,17 @@ def verified_blocks(plan, hits, spec, manual, pins, excluded, active_pairs):
                 require(any(h.question == q and h.answer_sha256 == digest(a) for q,a in active_pairs),
                         "нет покрывающей пары истории")
             if d.reason == "duplicate_manual":
-                require(any(h.path == n or h.text in spec["files"][n] for n in manual),
+                require(any(covered_by_manual(h, n, spec["files"][n], d.pinned) for n in manual),
                         "нет покрывающего ручного файла")
     require(set(accepted) == set(range(len(accepted))), "непрерывный порядок включений")
     for d in decisions:
         if d.reason == "duplicate_text":
             h = ids[d.chunk_id]
-            equivalent = lambda t: t.replace("\\r\\n", "\\n").replace("\\r","\\n")
+            # Только действительные CR/LF являются разделителями.
+            # Последний перевод строки уже учтён в lines; буквальные
+            # escape-последовательности и прочие символы не изменяем.
             require(any((h.path is not None and h2.path is not None
-                         and equivalent(h.text) == equivalent(h2.text)) or
+                         and lines(h.text) == lines(h2.text)) or
                         (h.message_id is not None and h2.message_id is not None
                          and (h.question_sha256,h.answer_sha256,h.text_sha256) ==
                              (h2.question_sha256,h2.answer_sha256,h2.text_sha256))

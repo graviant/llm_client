@@ -133,11 +133,13 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
     retrieval = None
     if search_request is not None:
         from .retrieval import prepare_retrieval
-        # Обязательное ядро проверяем до потенциально дорогого поиска.
-        # Используем тот же сборщик, чтобы превышение считалось одинаково.
-        build_messages(instruction=instruction, history=[], materials=materials, task=task,
-                       budget=budget, safety=profile.tokenizer_safety,
-                       merge_user_messages=profile.capabilities.merge_user_messages)
+        # Без закреплений ранний отказ уже учитывает всё обязательное ядро.
+        # С закреплениями окончательный сборщик должен получить их до оценки:
+        # возможны покрытие ручным файлом или более дешёвой парой истории.
+        if not search_request.pinned:
+            build_messages(instruction=instruction, history=[], materials=materials, task=task,
+                           budget=budget, safety=profile.tokenizer_safety,
+                           merge_user_messages=profile.capabilities.merge_user_messages)
         retrieval = prepare_retrieval(search_request, root, manual, snapshot=snapshot_enabled,
                                       safety=profile.tokenizer_safety)
     prepared = build_messages(

@@ -17,7 +17,7 @@ KS = (1, 5, 10, 20)
 INSTRUCTION = "Анализируй только представленные источники. Указывай доказательства по коду."
 CASE_IDS = {"history", "overflow", "fts", "limit", "past"}
 CANONICAL = "42c2004e50376d2dc647fd9f7363cb628578dd9663a45501834bb85eb6f09d6f"
-VERIFIER_VERSION = "rag-check-2"
+VERIFIER_VERSION = "rag-check-3"
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 
 

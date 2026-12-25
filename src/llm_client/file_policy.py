@@ -84,8 +84,9 @@ def _read_rules(folder: Path) -> list[tuple[str, bool]]:
 
 
 class FilePolicy:
-    def __init__(self, api_key_env: str | None = None):
-        self._api_key = os.getenv(api_key_env) if api_key_env else None
+    def __init__(self, api_key_env: str | tuple[str, ...] | None = None):
+        names = (api_key_env,) if isinstance(api_key_env, str) else api_key_env or ()
+        self._api_keys = tuple(value for name in names if (value := os.getenv(name)))
         self._rules: dict[Path, list[tuple[str, bool]]] = {}
         self._directories: dict[Path, str | None] = {}
 
@@ -141,7 +142,7 @@ class FilePolicy:
         return resolved
 
     def check_text(self, text: str, source: str) -> None:
-        if (self._api_key and self._api_key in text) or _MARKER.search(text):
+        if any(key in text for key in self._api_keys) or _MARKER.search(text):
             raise FileBlocked(f"Возможный секрет в источнике {source}. Отправка остановлена.")
 
 

@@ -14,6 +14,7 @@ from .file_policy import FilePolicy, FileBlocked
 from .project_loader import scan_project, read_source, split_source
 from .storage import models as m
 from .storage.database import create_session_factory, create_sqlite_engine
+from .settings.profiles import ROOT, IndexKeyPolicy
 
 PARSER_VERSION = f"ast-2.{sys.version_info.major}.{sys.version_info.minor}"
 
@@ -347,10 +348,12 @@ def _resolved(dep: Dependency, inventory: dict[str, set[str]]) -> Dependency:
 
 
 class CodeIndex:
-    def __init__(self, database):
+    def __init__(self, database, *, base_dir=ROOT, api_key_env=None, _key_policy=None):
         path = Path(database).resolve()
         if not path.is_file():
             raise InputError("База не найдена. Сначала выполните миграции Alembic.")
+        self._key_policy = _key_policy if _key_policy is not None else IndexKeyPolicy(base_dir, api_key_env)
+        self._key_policy.names()
         self.engine = create_sqlite_engine(path)
         try:
             if not sa.inspect(self.engine).has_table("file_versions"):
@@ -359,6 +362,14 @@ class CodeIndex:
             self.engine.dispose()
             raise
         self.factory = create_session_factory(self.engine)
+
+    @property
+    def api_key_env(self):
+        return self._key_policy.names()
+
+    @api_key_env.setter
+    def api_key_env(self, names):
+        self._key_policy.set_explicit(names)
 
     def __enter__(self):
         return self
@@ -370,14 +381,14 @@ class CodeIndex:
         self.engine.dispose()
 
     @staticmethod
-    def _root(db, pid):
+    def _root(db, pid, *, api_key_env=None):
         project = db.get(m.Project, parse_id(pid, "project_id"))
         if project is None:
             raise InputError("Проект не найден.")
         root = Path(project.root_path)
         if not root.is_absolute():
             raise InputError("Корень проекта должен быть абсолютным путём.")
-        return FilePolicy().require(root, directory=True)
+        return FilePolicy(api_key_env).require(root, directory=True)
 
     @staticmethod
     def _current(db, pid):
@@ -417,32 +428,58 @@ class CodeIndex:
                           tuple(Dependency(d.kind, d.source, d.target, d.line, d.target_path, d.uncertain) for d in deps))
 
     @staticmethod
+    def _allowed_entry(entry, api_key_env):
+        # AST может изменить написание строки (например, раскрыть escape).
+        # Проверяем сами метаданные до записи и до выдачи старой версии.
+        policy = FilePolicy(api_key_env)
+        try:
+            policy.check_text(entry.path, "путь индекса")
+            for symbol in entry.symbols:
+                for value in (symbol.name, symbol.signature, *symbol.decorators):
+                    policy.check_text(value, "метаданные символа")
+            for dep in entry.dependencies:
+                for value in (dep.source, dep.target, dep.target_path):
+                    if value is not None:
+                        policy.check_text(value, "метаданные связи")
+        except FileBlocked:
+            return False
+        return True
+
+    @staticmethod
     def _inventory(entries):
         return {r.path: {_module(r.path), *(f"{_module(r.path)}.{s.name}" for s in r.symbols)}
                 for r in entries if r.status == "python"}
 
     def refresh(self, project_id: UUID | str, *, force=False) -> IndexUpdate:
         pid = parse_id(project_id, "project_id")
-        policy = FilePolicy()
+        names = self.api_key_env
+        policy = FilePolicy(names)
         parsed = unchanged = removed = syntax = 0
         with self.factory.begin() as db:
-            root = self._root(db, pid)
+            root = self._root(db, pid, api_key_env=names)
             if not root.is_dir():
                 raise InputError("Корень проекта недоступен.")
             existing = {f.relative_path: (f, v) for f, v in self._current(db, pid)}
             for path in scan_project(root, policy=policy, log=lambda _: None):
-                source = self._read(root, path)
+                source = self._read(root, path, api_key_env=names)
                 if source is None:
                     continue
                 rel = source.path.relative_to(root).as_posix()
-                prior = existing.pop(rel, None)
-                if prior:
-                    file, version = prior
-                    same = version.sha256 == source.sha256 and version.parser_version == PARSER_VERSION
-                    if same and not force:
+                prior = existing.get(rel)
+                same = bool(prior and prior[1].sha256 == source.sha256
+                            and prior[1].parser_version == PARSER_VERSION)
+                if same and not force:
+                    if self._allowed_entry(self._entry(db, *prior), names):
+                        existing.pop(rel)
                         unchanged += 1
-                        syntax += version.status == "syntax_error"
-                        continue
+                        syntax += prior[1].status == "syntax_error"
+                    continue
+                entry = parse_source(source, rel)
+                if not self._allowed_entry(entry, names):
+                    continue
+                if prior:
+                    existing.pop(rel)
+                    file, version = prior
                     if not same:
                         version.is_current = False
                         db.flush()
@@ -452,7 +489,6 @@ class CodeIndex:
                     db.add(file)
                     db.flush()
                     version = None
-                entry = parse_source(source, rel)
                 if version is None:
                     version = m.FileVersion(file_id=file.id, sha256=source.sha256,
                                             encoding=source.encoding, parser_version=PARSER_VERSION,
@@ -475,8 +511,9 @@ class CodeIndex:
             # позднего. До фиксации удаляем все ставшие закрытыми версии.
             def prune():
                 gone = 0
-                for file, _ in self._current(db, pid):
-                    if self._read(root, root / file.relative_path) is None:
+                for file, version in self._current(db, pid):
+                    if (self._read(root, root / file.relative_path, api_key_env=names) is None
+                            or not self._allowed_entry(self._entry(db, file, version), names)):
                         db.delete(file)
                         gone += 1
                 db.flush()
@@ -497,26 +534,34 @@ class CodeIndex:
             if final_removed:
                 resolve_dependencies()
             syntax = sum(v.status == "syntax_error" for _, v in self._current(db, pid))
+            db.flush()
+            self._key_policy.ensure_current(names)
         return IndexUpdate(parsed, unchanged, removed, syntax)
 
     def entries(self, project_id: UUID | str) -> tuple[IndexEntry, ...]:
         """Выдаёт только актуальные, разрешённые версии; без текста источника."""
         pid = parse_id(project_id, "project_id")
+        names = self.api_key_env
         entries = []
         with self.factory() as db:
-            root = self._root(db, pid)
+            root = self._root(db, pid, api_key_env=names)
             for file, version in self._current(db, pid):
                 path = root / file.relative_path
-                source = self._read(root, path)
+                source = self._read(root, path, api_key_env=names)
                 if source is None or source.sha256 != version.sha256 or version.parser_version != PARSER_VERSION:
                     continue
-                entries.append(self._entry(db, file, version))
+                entry = self._entry(db, file, version)
+                if self._allowed_entry(entry, names):
+                    entries.append(entry)
             current = []
             for entry in entries:
-                source = self._read(root, root / entry.path)
-                if source is not None and source.sha256 == entry.sha256:
+                source = self._read(root, root / entry.path, api_key_env=names)
+                if (source is not None and source.sha256 == entry.sha256
+                        and self._allowed_entry(entry, names)):
                     current.append(entry)
             entries = current
         inventory = self._inventory(entries)
-        return tuple(replace(entry, dependencies=tuple(_resolved(d, inventory) for d in entry.dependencies))
-                     for entry in entries)
+        result = tuple(replace(entry, dependencies=tuple(_resolved(d, inventory) for d in entry.dependencies))
+                       for entry in entries)
+        self._key_policy.ensure_current(names)
+        return result

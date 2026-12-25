@@ -462,11 +462,13 @@ def test_preview_is_read_only_even_with_search_and_new_session(env):
 def test_selected_profile_key_not_ranked_or_sent(env, monkeypatch):
     # Синтетический ключ без общего регулярного маркера секрета.
     key = "test-data-for-one-specific-profile"
-    monkeypatch.setenv("LLMC_TEST_KEY", key)
+    monkeypatch.delenv("LLMC_TEST_KEY", raising=False)
     put(env.root, "lib.py", "def target(): return 1\n")
     put(env.root, "caller.py", f"from lib import target\ndef old_lookup(): return target() # {key}\n")
     refresh(env)
     hit = find(env, "old_lookup", path="caller.py")
+    # Уже построенный индекс: значение стало защищённым после обновления.
+    monkeypatch.setenv("LLMC_TEST_KEY", key)
     p = preview(env, "old_lookup", search=True)
     assert not included(p) and key not in str(p.messages)
     with pytest.raises(ValueError, match="Закрепл"):

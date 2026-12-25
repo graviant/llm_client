@@ -21,7 +21,7 @@ from .file_policy import FileBlocked, FilePolicy
 from .project_loader import _LINE, _spans
 from .storage import models as m
 from .storage.database import create_session_factory, create_sqlite_engine
-from .settings.profiles import ROOT
+from .settings.profiles import ROOT, IndexKeyPolicy
 
 SPLIT_VERSION = "search-2"
 _CHARS = 4000
@@ -413,7 +413,8 @@ class SearchIndex:
             raise SearchUnavailable("База не найдена. Сначала выполните миграции Alembic.")
         self.database = path
         self.base_dir = Path(base_dir).resolve()
-        self.api_key_env = api_key_env
+        self._key_policy = IndexKeyPolicy(self.base_dir, api_key_env)
+        self._key_policy.names()
         self.engine = create_sqlite_engine(path)
         try:
             if not sa.inspect(self.engine).has_table("search_chunks"):
@@ -422,6 +423,14 @@ class SearchIndex:
             self.engine.dispose()
             raise
         self.factory = create_session_factory(self.engine)
+
+    @property
+    def api_key_env(self):
+        return self._key_policy.names()
+
+    @api_key_env.setter
+    def api_key_env(self, names):
+        self._key_policy.set_explicit(names)
 
     def __enter__(self):
         return self
@@ -441,11 +450,10 @@ class SearchIndex:
         binding = load_selection(path)
         return binding.session_id if binding.project_id == parse_id(project_id, "project_id") else None
 
-    @staticmethod
-    def _scope(db, project_id, session_id):
+    def _scope(self, db, project_id, session_id, names):
         pid = parse_id(project_id, "project_id")
         sid = parse_id(session_id, "session_id") if session_id is not None else None
-        root = CodeIndex._root(db, pid)
+        root = CodeIndex._root(db, pid, api_key_env=names)
         if sid is not None:
             session = db.get(m.ChatSession, sid)
             if session is None or session.project_id != pid:
@@ -469,7 +477,9 @@ class SearchIndex:
             if (source is None or source.sha256 != version.sha256 or source.path != path
                     or version.parser_version != code_index.PARSER_VERSION):
                 continue
-            current.append((version.id, source, CodeIndex._entry(db, file, version)))
+            entry = CodeIndex._entry(db, file, version)
+            if CodeIndex._allowed_entry(entry, api_key_env):
+                current.append((version.id, source, entry))
         inventory = CodeIndex._inventory([entry for _, _, entry in current])
         chunks = []
         for version, source, entry in current:
@@ -507,19 +517,22 @@ class SearchIndex:
     def refresh(self, project_id, *, session_id=None, all_sessions=False, force=False) -> SearchUpdate:
         if type(all_sessions) is not bool:
             raise InputError("Явно укажите область истории.")
+        names = self.api_key_env
         session_id = self._active(project_id, session_id, all_sessions)
         # Проверяем область до изменения индекса кода.
         with self.factory() as db:
-            pid, sid, _ = self._scope(db, project_id, session_id)
+            pid, sid, _ = self._scope(db, project_id, session_id, names)
             # Удаление файла в CodeIndex каскадно удаляет его фрагменты.
             # Считаем их до обновления кода, не затрагивая другие диалоги.
             before_ids = {row.id for row in self._rows(db, pid, sid, all_sessions)}
-        with CodeIndex(self.database) as index:
+        # Унаследованные из профилей имена не становятся явными во вложенном индексе.
+        with CodeIndex(self.database, _key_policy=self._key_policy) as index:
             index.refresh(pid, force=force)
         with self.factory.begin() as db:
-            pid, sid, root = self._scope(db, pid, sid)
-            chunks = self._collect(db, pid, sid, root, all_sessions)
-            chunks = self._verified(db, pid, sid, root, all_sessions, chunks)
+            pid, sid, root = self._scope(db, pid, sid, names)
+            options = dict(api_key_env=names)
+            chunks = self._collect(db, pid, sid, root, all_sessions, **options)
+            chunks = self._verified(db, pid, sid, root, all_sessions, chunks, **options)
             existing = {(r.file_version_id, r.message_id, r.position): r for r in self._rows(db, pid, sid, all_sessions)}
             added = unchanged = 0
             removed = len(before_ids - {row.id for row in existing.values()})
@@ -539,6 +552,8 @@ class SearchIndex:
                 removed += 1
             db.flush()
             db.add_all(pending)
+            db.flush()
+            self._key_policy.ensure_current(names)
         return SearchUpdate(added, unchanged, removed)
 
     def search(self, project_id, query: str, *, session_id=None, all_sessions=False,
@@ -552,15 +567,16 @@ class SearchIndex:
             raise InputError("Закрепления должны быть списком UUID.")
         pinned = tuple(dict.fromkeys(parse_id(value, "UUID фрагмента") for value in pinned))
         inspected_ids = tuple(dict.fromkeys(parse_id(value, "UUID фрагмента") for value in _inspect_ids))
+        names = self.api_key_env
         options = dict(include_files=include_files, include_history=include_history,
-                       assistant_only=assistant_only, api_key_env=self.api_key_env)
+                       assistant_only=assistant_only, api_key_env=names)
         if not isinstance(query, str) or not query.strip() or type(limit) is not int or limit <= 0:
             raise InputError("Нужны непустой запрос и положительный лимит поиска.")
-        FilePolicy(self.api_key_env).check_text(query, "поисковый запрос")
+        FilePolicy(names).check_text(query, "поисковый запрос")
         if use_active:
             session_id = self._active(project_id, session_id, all_sessions)
         with self.factory() as db:
-            pid, sid, root = self._scope(db, project_id, session_id)
+            pid, sid, root = self._scope(db, project_id, session_id, names)
             rows = {(r.file_version_id, r.message_id, r.position): r for r in self._rows(db, pid, sid, all_sessions, **options)}
             chunks = [c for c in self._collect(db, pid, sid, root, all_sessions, **options)
                       if c.key in rows and _matches(rows[c.key], c)]
@@ -574,7 +590,7 @@ class SearchIndex:
             fts_available, scores = _fts(chunks, terms)
             ranked = _rank(chunks, query, scores)
             with self.factory() as db:
-                pid, sid, root = self._scope(db, pid, sid)
+                pid, sid, root = self._scope(db, pid, sid, names)
                 latest = self._verified(db, pid, sid, root, all_sessions, chunks, **options)
                 rows = {(r.file_version_id, r.message_id, r.position): r for r in self._rows(db, pid, sid, all_sessions, **options)}
                 checked = {}
@@ -585,7 +601,7 @@ class SearchIndex:
                         continue
                     if now.path is not None:
                         if now.path not in checked:
-                            source = CodeIndex._read(root, root / now.path, api_key_env=self.api_key_env)
+                            source = CodeIndex._read(root, root / now.path, api_key_env=names)
                             checked[now.path] = (source is not None and source.path == root / now.path
                                                  and source.sha256 == now.source_sha256)
                         if not checked[now.path]:
@@ -612,8 +628,11 @@ class SearchIndex:
                 # Проверяем уже известные UUID вне отсечения списка. Это не
                 # дополнительные автоматические кандидаты для отбора.
                 known = tuple(inspected(uid) for uid in inspected_ids if uid in positions)
-                return SearchResult(tuple(hits), fts_available, known)
+                result = SearchResult(tuple(hits), fts_available, known)
+                self._key_policy.ensure_current(names)
+                return result
             chunks = valid
         if pinned and _require_pins:
             raise InputError("Закреплённый фрагмент недоступен в выбранной области или устарел.")
+        self._key_policy.ensure_current(names)
         return SearchResult((), fts_available)
