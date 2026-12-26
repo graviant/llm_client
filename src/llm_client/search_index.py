@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -80,6 +81,9 @@ class SearchResult:
     fts_available: bool
     # Внутренний снимок для повторной проверки уже известного UUID.
     inspected: tuple[SearchHit, ...] = ()
+    # Только для узкого поиска: отпечаток проверенного корпуса, не
+    # ограниченного выдачей limit. Не содержит исходные тексты или пути.
+    scope_signature: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -402,6 +406,25 @@ def _matches(row, chunk):
     return all(getattr(row, name) == value for name, value in chunk.values.items())
 
 
+def _scope_signature(chunks, row_ids, fts_available, hits):
+    """Отпечаток всего проверенного узкого корпуса и его выдачи."""
+    digest = sha256()
+
+    def add(value):
+        digest.update(json.dumps(value, default=str, sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+
+    add(fts_available)
+    for chunk in chunks:
+        # Метаданные совпали с актуальной строкой и прочитанным источником.
+        # В отпечаток входят также фрагменты за пределами limit; список
+        # метаданных всего корпуса не сохраняется в результате предпросмотра.
+        add((row_ids[chunk.key], chunk.path, chunk.source_sha256, chunk.values))
+    add(tuple((hit.id, hit.reasons, hit.bm25) for hit in hits))
+    return digest.hexdigest()
+
+
 class SearchUnavailable(InputError):
     """Нет схемы поиска; ручной режим остаётся доступен."""
 
@@ -517,7 +540,7 @@ class SearchIndex:
     def refresh(self, project_id, *, session_id=None, all_sessions=False, force=False) -> SearchUpdate:
         if type(all_sessions) is not bool:
             raise InputError("Явно укажите область истории.")
-        names = self.api_key_env
+        names, stamp = self._key_policy.snapshot()
         session_id = self._active(project_id, session_id, all_sessions)
         # Проверяем область до изменения индекса кода.
         with self.factory() as db:
@@ -553,12 +576,13 @@ class SearchIndex:
             db.flush()
             db.add_all(pending)
             db.flush()
-            self._key_policy.ensure_current(names)
+            self._key_policy.ensure_current(names, stamp)
         return SearchUpdate(added, unchanged, removed)
 
     def search(self, project_id, query: str, *, session_id=None, all_sessions=False,
                limit=20, include_files=True, include_history=True, assistant_only=False,
-               use_active=True, pinned=(), _inspect_ids=(), _require_pins=True) -> SearchResult:
+               use_active=True, pinned=(), _inspect_ids=(), _require_pins=True,
+               _allowed_paths: frozenset[str] | None = None) -> SearchResult:
         """Поиск и явные закрепления в одной проверяемой области."""
         if any(type(value) is not bool for value in (all_sessions, include_files, include_history,
                                                        assistant_only, use_active, _require_pins)):
@@ -567,7 +591,10 @@ class SearchIndex:
             raise InputError("Закрепления должны быть списком UUID.")
         pinned = tuple(dict.fromkeys(parse_id(value, "UUID фрагмента") for value in pinned))
         inspected_ids = tuple(dict.fromkeys(parse_id(value, "UUID фрагмента") for value in _inspect_ids))
-        names = self.api_key_env
+        if _allowed_paths is not None and (type(_allowed_paths) is not frozenset
+                or any(type(path) is not str for path in _allowed_paths)):
+            raise InputError("Некорректная область файлового поиска.")
+        names, stamp = self._key_policy.snapshot()
         options = dict(include_files=include_files, include_history=include_history,
                        assistant_only=assistant_only, api_key_env=names)
         if not isinstance(query, str) or not query.strip() or type(limit) is not int or limit <= 0:
@@ -581,23 +608,51 @@ class SearchIndex:
             chunks = [c for c in self._collect(db, pid, sid, root, all_sessions, **options)
                       if c.key in rows and _matches(rows[c.key], c)]
             row_ids = {c.key: rows[c.key].id for c in chunks}
+            if _allowed_paths is not None:
+                # Узкая область до ранжирования и отсечения по limit.
+                # Явные закрепления сохраняются только из проверенной области проекта.
+                chunks = [c for c in chunks if c.path in _allowed_paths or row_ids[c.key] in pinned]
         terms = set(re.findall(r"\w+", query.casefold(), re.UNICODE))
         # Проверяем не только сами результаты, но и все источники связей
         # и корпус BM25. При изменении ранжируем только сохранившиеся
         # проверенные фрагменты. Число попыток ограничено: если источники
         # продолжают меняться, безопаснее не выдавать устаревшие причины.
         for _ in range(2):
-            fts_available, scores = _fts(chunks, terms)
-            ranked = _rank(chunks, query, scores)
+            # Закрепления вне необязательной области остаются в общем
+            # наборе проверки UUID и актуальности, но не образуют корпус
+            # BM25 и не служат источниками причин автоматического отбора.
+            # Закреплённый фрагмент внутри области уже входит в её корпус.
+            rank_positions = None
+            corpus = chunks
+            if _allowed_paths is not None:
+                rank_positions = [i for i, chunk in enumerate(chunks) if chunk.path in _allowed_paths]
+                corpus = [chunks[i] for i in rank_positions]
+            fts_available, scores = _fts(corpus, terms)
+            ranked = _rank(corpus, query, scores)
+            if rank_positions is not None:
+                # После ранжирования возвращаем координаты полного набора
+                # для проверки, закреплений и прежнего отсечения по limit.
+                ranked = [(priority, rank, rank_positions[i], reasons, score)
+                          for priority, rank, i, reasons, score in ranked]
             with self.factory() as db:
                 pid, sid, root = self._scope(db, pid, sid, names)
-                latest = self._verified(db, pid, sid, root, all_sessions, chunks, **options)
+                # В узкой области проверяем весь текущий набор заново,
+                # в том числе появившиеся за время ранжирования фрагменты.
+                # Прежний поиск без заданной области сохраняет проверку
+                # только первоначального списка кандидатов.
+                if _allowed_paths is None:
+                    latest = self._verified(db, pid, sid, root, all_sessions, chunks, **options)
+                else:
+                    latest = self._collect(db, pid, sid, root, all_sessions, **options)
                 rows = {(r.file_version_id, r.message_id, r.position): r for r in self._rows(db, pid, sid, all_sessions, **options)}
                 checked = {}
-                valid = []
+                valid, valid_ids = [], {}
                 for now in latest:
                     row = rows.get(now.key)
-                    if row is None or row.id != row_ids[now.key] or not _matches(row, now):
+                    if (row is None or (_allowed_paths is None and row.id != row_ids[now.key])
+                            or not _matches(row, now)):
+                        continue
+                    if _allowed_paths is not None and now.path not in _allowed_paths and row.id not in pinned:
                         continue
                     if now.path is not None:
                         if now.path not in checked:
@@ -607,7 +662,9 @@ class SearchIndex:
                         if not checked[now.path]:
                             continue
                     valid.append(now)
-            if valid == chunks:
+                    valid_ids[now.key] = row.id
+            same_ids = _allowed_paths is None or all(row_ids.get(key) == uid for key, uid in valid_ids.items())
+            if valid == chunks and same_ids:
                 positions = {row_ids[chunk.key]: i for i, chunk in enumerate(valid)}
                 if _require_pins and any(uid not in positions for uid in pinned):
                     raise InputError("Закреплённый фрагмент недоступен в выбранной области или устарел.")
@@ -628,11 +685,20 @@ class SearchIndex:
                 # Проверяем уже известные UUID вне отсечения списка. Это не
                 # дополнительные автоматические кандидаты для отбора.
                 known = tuple(inspected(uid) for uid in inspected_ids if uid in positions)
-                result = SearchResult(tuple(hits), fts_available, known)
-                self._key_policy.ensure_current(names)
+                signature = (_scope_signature(valid, valid_ids, fts_available, hits)
+                             if _allowed_paths is not None else None)
+                result = SearchResult(tuple(hits), fts_available, known, signature)
+                self._key_policy.ensure_current(names, stamp)
                 return result
             chunks = valid
+            if _allowed_paths is not None:
+                row_ids = valid_ids
+        if _allowed_paths is not None:
+            # При повторном изменении узкого корпуса нельзя выдавать
+            # пустой список как подтверждённый снимок материалов.
+            self._key_policy.ensure_current(names, stamp)
+            raise SearchUnavailable("Область поискового индекса изменилась. Повторите поиск.")
         if pinned and _require_pins:
             raise InputError("Закреплённый фрагмент недоступен в выбранной области или устарел.")
-        self._key_policy.ensure_current(names)
+        self._key_policy.ensure_current(names, stamp)
         return SearchResult((), fts_available)

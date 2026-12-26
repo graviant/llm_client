@@ -37,10 +37,18 @@ class SearchRequest:
     limit: int = 20
     pinned: tuple[UUID, ...] = ()
     excluded: tuple[UUID, ...] = ()
-    api_key_env: str | None = None
+    api_key_env: str | tuple[str, ...] | None = None
+    allowed_paths: frozenset[str] | None = None
+
+    def _scope_options(self):
+        return {} if self.allowed_paths is None else {"_allowed_paths": self.allowed_paths}
 
     def lookup(self) -> tuple[SearchPlan, tuple[SearchHit, ...]]:
-        status, fts, message, hits = "ready", None, None, ()
+        plan, hits, _ = self._lookup()
+        return plan, hits
+
+    def _lookup(self) -> tuple[SearchPlan, tuple[SearchHit, ...], str | None]:
+        status, fts, message, hits, scope_signature = "ready", None, None, (), None
         try:
             if self.database is None or self.project_id is None:
                 raise SearchUnavailable("Поиск недоступен без привязки к SQLite 0005.")
@@ -48,22 +56,29 @@ class SearchRequest:
                 result = index.search(self.project_id, self.task, session_id=self.session_id,
                                       all_sessions=self.all_sessions, use_active=False,
                                       include_files=self.include_files, include_history=self.include_history,
-                                      assistant_only=True, limit=self.limit, pinned=self.pinned)
+                                      assistant_only=True, limit=self.limit, pinned=self.pinned,
+                                      **self._scope_options())
                 hits, fts = result.hits, result.fts_available
+                if self.allowed_paths is not None:
+                    scope_signature = result.scope_signature
                 if not hits:
                     message = "Нет актуальных кандидатов; при необходимости обновите индекс командой search-index."
         except SearchUnavailable as exc:
             if self.pinned:
                 raise InputError("Закреплённый фрагмент недоступен: нет поискового индекса.") from None
             status, message = "unavailable", str(exc)
-        return SearchPlan(status, fts, self.all_sessions, self.include_files,
-                          self.include_history, self.limit, message=message), hits
+        return (SearchPlan(status, fts, self.all_sessions, self.include_files,
+                           self.include_history, self.limit, message=message), hits, scope_signature)
 
-    def validate(self, selected: tuple[SearchHit, ...], detailed: tuple[SearchHit, ...]) -> SearchValidation:
-        """Проверяет выбранные причины и доступ даже для исключённых кандидатов."""
-        if not selected and not detailed and not self.pinned:
+    def validate(self, selected: tuple[SearchHit, ...], detailed: tuple[SearchHit, ...],
+                 *, scope_signature: str | None = None) -> SearchValidation:
+        """Проверяет причины, доступ и полный снимок узкой области."""
+        scoped = self.allowed_paths is not None
+        if not scoped and not selected and not detailed and not self.pinned:
             return SearchValidation(frozenset(), True)
         known = tuple(dict.fromkeys(hit.id for hit in detailed))
+        if scoped and scope_signature is None:
+            return SearchValidation(frozenset(known), False)
         try:
             if self.database is None or self.project_id is None:
                 raise SearchUnavailable("Нет поискового индекса.")
@@ -72,7 +87,7 @@ class SearchRequest:
                                       all_sessions=self.all_sessions, use_active=False,
                                       include_files=self.include_files, include_history=self.include_history,
                                       assistant_only=True, limit=self.limit, pinned=self.pinned,
-                                      _inspect_ids=known, _require_pins=False)
+                                      _inspect_ids=known, _require_pins=False, **self._scope_options())
         except (ValueError, OSError, SQLAlchemyError):
             # При невозможности подтвердить доступ не сохраняем подробности.
             return SearchValidation(frozenset(known), False)
@@ -86,6 +101,8 @@ class SearchRequest:
         inspected = {hit.id: hit for hit in result.inspected}
         invalid = frozenset(hit.id for hit in detailed if not same(hit, inspected))
         selected_ok = all(same(hit, current) for hit in selected) and all(uid in current for uid in self.pinned)
+        if scoped and result.scope_signature != scope_signature:
+            selected_ok = False
         return SearchValidation(invalid, selected_ok)
 
 
@@ -155,6 +172,7 @@ class Retrieval:
     materials: tuple[SearchMaterial, ...] = field(repr=False)
     decisions: list[SearchDecision]
     sources: dict[UUID, Source] = field(repr=False)
+    scope_signature: str | None = field(default=None, repr=False)
 
     def finish(self, selected, reasons) -> tuple[SearchPlan, tuple[SearchHit, ...]]:
         orders = {uid: i for i, uid in enumerate(selected)}
@@ -169,7 +187,11 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
     """Повторно проверяет кандидатов при построении плана, не сохраняет текст."""
     from .context_manager import estimate_tokens
 
-    plan, hits = request.lookup()
+    if request.allowed_paths is None:
+        plan, hits = request.lookup()
+        scope_signature = None
+    else:
+        plan, hits, scope_signature = request._lookup()
     decisions, materials, sources, eligible = [], [], {}, {}
     cached: dict[Path, Source] = {}
     manual_hashes = {source.sha256 for source in manual.values()}
@@ -181,7 +203,8 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
             decisions.append(_decision(hit, reason="excluded"))
             continue
         try:
-            if hit.project_id != request.project_id or not hit.is_current:
+            if (hit.project_id != request.project_id or not hit.is_current
+                    or request.allowed_paths is not None and not pinned and hit.path not in request.allowed_paths):
                 raise FileBlocked("Источник вне области поиска.")
             policy = FilePolicy(request.api_key_env)
             policy.check_text(hit.text, "найденный фрагмент")
@@ -238,4 +261,4 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
             sources[hit.id] = source
     used = {d.chunk_id for d in decisions}
     decisions.extend(SearchDecision(uid, False, "excluded") for uid in request.excluded if uid not in used)
-    return Retrieval(plan, eligible, tuple(materials), decisions, sources)
+    return Retrieval(plan, eligible, tuple(materials), decisions, sources, scope_signature)

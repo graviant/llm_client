@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import dataclass, field, fields
 from hashlib import sha256
 from pathlib import Path
@@ -11,9 +12,34 @@ from urllib.parse import urlsplit
 import yaml
 from dotenv import load_dotenv
 
-# profiles.py → settings → llm_client → src → корень проекта
-ROOT = Path(__file__).resolve().parents[3]
-MODELS_YAML = ROOT / "config" / "models.yaml"
+# Разделяем ресурсы пакета и рабочие данные. Текущий каталог процесса
+# не является доверенным источником профилей и ключей.
+_PACKAGE = Path(__file__).resolve().parents[1]
+ROOT = _PACKAGE.parent.parent
+_BUNDLED_CONFIG = _PACKAGE / "config"
+_FROM_SOURCE = _PACKAGE.parent.name == "src" and not _BUNDLED_CONFIG.is_dir()
+
+
+def config_dir(base_dir: Path) -> Path:
+    """Только установленный клиент с базой по умолчанию использует YAML из wheel."""
+    if not _FROM_SOURCE and base_dir == _PACKAGE.parent.parent:
+        return _BUNDLED_CONFIG
+    return base_dir / "config"
+
+
+MODELS_YAML = config_dir(ROOT) / "models.yaml"
+
+
+def _safe_scale_limit(max_count: int) -> float:
+    """Безопасная граница коэффициента для положительного предельного счётчика."""
+    limit = sys.float_info.max / max_count
+    # При округлении частного вверх обратное умножение может дать inf
+    # (в частности, для 2**31 - 1). Берём соседний меньший float.
+    return limit if math.isfinite(limit * max_count) else math.nextafter(limit, 0.0)
+
+
+# Число токенов получается через len и не может превышать sys.maxsize.
+_MAX_TOKENIZER_SAFETY = _safe_scale_limit(sys.maxsize)
 
 
 @dataclass(frozen=True)
@@ -122,29 +148,56 @@ class ModelProfile:
             raise ValueError(f"{self.name}: usable_context больше context_window")
         if self.prompt_budget <= 0:
             raise ValueError(f"{self.name}: проверьте usable_context и max_output")
-        if (type(self.tokenizer_safety) not in (int, float)
-                or not math.isfinite(self.tokenizer_safety) or self.tokenizer_safety < 1):
+        safety = self.tokenizer_safety
+        if (type(safety) not in (int, float) or safety < 1
+                or type(safety) is float and not math.isfinite(safety)):
             raise ValueError(f"{self.name}: tokenizer_safety должен быть не меньше 1")
+        # Сравнение не требует опасного преобразования огромного int во float.
+        if safety > _MAX_TOKENIZER_SAFETY:
+            raise ProfileConfigurationError("Коэффициент tokenizer_safety слишком велик для оценки токенов.")
 
 
 _FIELDS = {f.name for f in fields(ModelProfile)}
 
 
-def _parse_profiles(text: str, path: Path) -> dict:
-    data = yaml.safe_load(text)
+class ProfileConfigurationError(ValueError):
+    """Безопасная диагностика разбора или структуры конфигурации профилей."""
+
+    def __init__(self, message: str, *, safe_reason: str | None = None):
+        super().__init__(message)
+        self.safe_reason = message if safe_reason is None else safe_reason
+
+
+def _parse_profiles(text: str | bytes, path: Path) -> dict:
+    # И загрузчик профиля, и политика ключей получают одинаковую
+    # обезличенную ошибку. Не выводим путь и фрагменты YAML из исключения.
+    if isinstance(text, bytes):
+        try:
+            text = text.decode("utf-8-sig")
+        except UnicodeError:
+            raise ProfileConfigurationError("Конфигурация профилей должна быть в UTF-8.") from None
+    try:
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, IndexError, KeyError, AttributeError):
+        # Некоторые конструкторы скаляров PyYAML (даты, !!int,
+        # !!bool, !!timestamp) поднимают ошибки преобразования
+        # вместо YAMLError. Перехватываем их только на границе разбора.
+        raise ProfileConfigurationError("Некорректный YAML конфигурации профилей.") from None
     if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
-        raise ValueError(f"{path}: ожидается словарь profiles")
+        raise ProfileConfigurationError("В конфигурации ожидается словарь profiles.")
     for section in ("profiles", "presets"):
         values = data.get(section, {})
         if not isinstance(values, dict) or any(
-            not isinstance(k, str) or not isinstance(v, dict) for k, v in values.items()
+            not isinstance(k, str) or not isinstance(v, dict)
+            or any(not isinstance(field, str) for field in v)
+            for k, v in values.items()
         ):
-            raise ValueError(f"{path}: неверная структура {section}")
+            raise ProfileConfigurationError(f"Неверная структура раздела {section}.")
     return data
 
 
 def _read(path: Path) -> dict:
-    return _parse_profiles(path.read_text("utf-8-sig"), path)
+    return _parse_profiles(path.read_bytes(), path)
 
 
 def list_profiles(path: Path = MODELS_YAML) -> tuple[str | None, list[str]]:
@@ -166,48 +219,68 @@ class IndexKeyPolicy:
         # остаётся обязательной, даже если вызывающий убрал все явные имена.
         self.explicit = names if isinstance(names, str) else tuple(names or ())
 
-    def names(self):
-        path = self.base / "config" / "models.yaml"
+    def _configured_names(self):
+        path = config_dir(self.base) / "models.yaml"
         explicit = self.explicit
         try:
-            try:
-                raw = path.read_bytes()
-            except FileNotFoundError:
-                # Клиент может работать без файла профилей с самого начала.
-                # Исчезновение уже известной политики нельзя понимать как снятие запретов.
-                if self._seen_config:
-                    raise ValueError
-                raw = None
-            else:
-                self._seen_config = True
-            # mtime и размер не отличают две разные конфигурации. Читаем байты
-            # заново; однократный кеш разбора хранит только хеш и имена переменных.
-            digest = sha256(raw).digest() if raw is not None else None
-            cached = self._cache
-            if cached is not None and cached[:2] == (digest, explicit):
-                return cached[2]
-            keys = [explicit] if isinstance(explicit, str) else list(explicit)
-            if raw is not None:
-                profiles = _parse_profiles(raw.decode("utf-8-sig"), path)["profiles"]
-                keys.extend(p.get("api_key_env") for p in profiles.values())
-            if any(k is not None and (not isinstance(k, str) or not k.strip()) for k in keys):
-                raise ValueError
-            names = tuple(dict.fromkeys(k for k in keys if k is not None))
-            if names:
-                load_dotenv(self.base / ".env", override=False)
-        except (OSError, UnicodeError, yaml.YAMLError, ValueError):
-            # Исключение парсера может включать содержимое конфигурации.
-            raise ValueError("Не удалось прочитать политику ключей для локального индекса.") from None
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            # Исчезновение известной политики нельзя понимать как снятие запретов.
+            if self._seen_config:
+                raise ValueError from None
+            raw = None
+        else:
+            self._seen_config = True
+        digest = sha256(raw).digest() if raw is not None else None
+        cached = self._cache
+        if cached is not None and cached[:2] == (digest, explicit):
+            return cached[2]
+        keys = [explicit] if isinstance(explicit, str) else list(explicit)
+        if raw is not None:
+            profiles = _parse_profiles(raw, path)["profiles"]
+            keys.extend(p.get("api_key_env") for p in profiles.values())
+        if any(k is not None and (not isinstance(k, str) or not k.strip()) for k in keys):
+            raise ValueError
+        names = tuple(dict.fromkeys(k for k in keys if k is not None))
         result = explicit if isinstance(explicit, str) and names == (explicit,) else names
         self._cache = digest, explicit, result
         return result
 
-    def ensure_current(self, snapshot):
-        """Не публикуем результаты, полученные при иной политике внутри операции."""
-        def as_set(names):
-            return {names} if isinstance(names, str) else set(names)
+    def names(self):
+        try:
+            names = self._configured_names()
+            if names:
+                # Кешируется только разбор YAML: отсутствующее в процессе значение
+                # могло появиться в доверенном .env и при прежнем наборе имён.
+                load_dotenv(self.base / ".env", override=False)
+            return names
+        except ProfileConfigurationError as exc:
+            # Сохраняем прежнюю диагностику индексатора (D05), но
+            # передаём уже обезличенную конкретную причину для B03.
+            raise ProfileConfigurationError(
+                "Не удалось прочитать политику ключей для локального индекса.",
+                safe_reason=exc.safe_reason) from None
+        except (OSError, UnicodeError, yaml.YAMLError, ValueError):
+            # Исключение чтения или разбора может содержать закрытые сведения.
+            raise ValueError("Не удалось прочитать политику ключей для локального индекса.") from None
 
-        if as_set(self.names()) != as_set(snapshot):
+    @staticmethod
+    def _name_set(names):
+        return {names} if isinstance(names, str) else set(names)
+
+    def snapshot(self):
+        """Снимок имён и действующих ограничений только на время одной операции."""
+        names = self.names()
+        # Отпечатки не попадают в кеш, БД или диагностику. Отсутствующее
+        # и пустое значения одинаково не добавляют ограничения в FilePolicy.
+        stamp = {name: sha256((os.getenv(name) or "").encode("utf-8", "surrogatepass")).digest()
+                 for name in self._name_set(names)}
+        return names, stamp
+
+    def ensure_current(self, names, stamp=None):
+        """Перед фиксацией или выдачей заново проверяем в том числе значения."""
+        current, current_stamp = self.snapshot()
+        if self._name_set(current) != self._name_set(names) or (stamp is not None and stamp != current_stamp):
             raise ValueError("Политика ключей изменилась во время операции. Повторите операцию.")
 
 
@@ -222,7 +295,12 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
     load_dotenv(env_file or ROOT / ".env", override=False)
     data = _read(path)
     profiles, presets = data.get("profiles", {}), data.get("presets", {})
-    name = name or data.get("default")
+    if name is None or (type(name) is str and not name):
+        name = data.get("default")
+        if type(name) is not str or not name.strip():
+            raise ProfileConfigurationError("Имя профиля по умолчанию должно быть непустой строкой.")
+    elif type(name) is not str or not name.strip():
+        raise ProfileConfigurationError("Имя профиля должно быть непустой строкой.")
     if name not in profiles:
         raise ValueError(f"Неизвестный профиль: {name}. Доступны: {list(profiles)}")
 

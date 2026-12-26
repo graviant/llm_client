@@ -29,7 +29,7 @@ from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
 from .providers.retry import describe, guard_dispatch, observe_rate_limits
 from .reports import StatsFilter, StatsReport
-from .settings.profiles import ROOT, ModelProfile, load_profile
+from .settings.profiles import ROOT, ModelProfile, load_profile, config_dir
 from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import SearchPlan, StoredAnswer
@@ -379,7 +379,7 @@ class LLMClient:
             root = session.project_root
             old_files = {p: session.hashes.get(str(p)) for p in session.files}
 
-        profile = load_profile(request.model, self.base_dir / 'config' / 'models.yaml',
+        profile = load_profile(request.model, config_dir(self.base_dir) / 'models.yaml',
                                env_file=self.base_dir / '.env', context=request.context,
                                preset=request.preset)
         policy = FilePolicy(profile.api_key_env)
@@ -648,7 +648,7 @@ class LLMClient:
                     snapshots: bool, prompt_name: str, include_history: bool,
                     search_request: SearchRequest | None = None) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
-        tariff = load_tariff(self.base_dir / 'config' / 'pricing.yaml', profile, policy)
+        tariff = load_tariff(config_dir(self.base_dir) / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,

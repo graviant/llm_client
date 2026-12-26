@@ -452,7 +452,7 @@ class CodeIndex:
 
     def refresh(self, project_id: UUID | str, *, force=False) -> IndexUpdate:
         pid = parse_id(project_id, "project_id")
-        names = self.api_key_env
+        names, stamp = self._key_policy.snapshot()
         policy = FilePolicy(names)
         parsed = unchanged = removed = syntax = 0
         with self.factory.begin() as db:
@@ -535,13 +535,13 @@ class CodeIndex:
                 resolve_dependencies()
             syntax = sum(v.status == "syntax_error" for _, v in self._current(db, pid))
             db.flush()
-            self._key_policy.ensure_current(names)
+            self._key_policy.ensure_current(names, stamp)
         return IndexUpdate(parsed, unchanged, removed, syntax)
 
     def entries(self, project_id: UUID | str) -> tuple[IndexEntry, ...]:
         """Выдаёт только актуальные, разрешённые версии; без текста источника."""
         pid = parse_id(project_id, "project_id")
-        names = self.api_key_env
+        names, stamp = self._key_policy.snapshot()
         entries = []
         with self.factory() as db:
             root = self._root(db, pid, api_key_env=names)
@@ -563,5 +563,5 @@ class CodeIndex:
         inventory = self._inventory(entries)
         result = tuple(replace(entry, dependencies=tuple(_resolved(d, inventory) for d in entry.dependencies))
                        for entry in entries)
-        self._key_policy.ensure_current(names)
+        self._key_policy.ensure_current(names, stamp)
         return result

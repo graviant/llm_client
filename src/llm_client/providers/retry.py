@@ -95,6 +95,27 @@ def guard_dispatch(callback: Callable[[], None] | None):
         _dispatch_guard.reset(token)
 
 
+# Сам таймаут вычисляется адаптером после защитной проверки, непосредственно
+# перед обращением к транспорту. Обычные запросы не получают переопределения.
+_timeout_remaining: ContextVar[Callable[[], float | None] | None] = ContextVar(
+    "dispatch_timeout_remaining", default=None)
+
+
+@contextmanager
+def limit_dispatch_timeout(callback: Callable[[], float | None]):
+    token = _timeout_remaining.set(callback)
+    try:
+        yield
+    finally:
+        _timeout_remaining.reset(token)
+
+
+def dispatch_timeout(default: int | float) -> int | float | None:
+    callback = _timeout_remaining.get()
+    left = callback() if callback is not None else None
+    return min(default, left) if left is not None else None
+
+
 _attempt_limit: ContextVar[int | None] = ContextVar("retry_attempt_limit", default=None)
 
 

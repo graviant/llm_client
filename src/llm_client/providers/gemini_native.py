@@ -14,7 +14,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 from openai import APIStatusError
 
 from .base import ChatResult, Usage
-from .retry import with_retry
+from .retry import dispatch_timeout, with_retry
 from .validation import validate_generation
 from ..settings.profiles import ModelProfile
 from ..usage import account_usage
@@ -145,7 +145,8 @@ class GeminiProvider:
             url += "?alt=sse"
         try:
             request = Request(url, data=json.dumps(body, ensure_ascii=False).encode(), headers=headers, method="POST")
-            response = self.transport(request, self.profile.timeout)
+            timeout = dispatch_timeout(self.profile.timeout)
+            response = self.transport(request, self.profile.timeout if timeout is None else timeout)
         except TimeoutError:
             raise TimeoutError("Истёк срок ожидания запроса Gemini") from None
         except URLError as exc:

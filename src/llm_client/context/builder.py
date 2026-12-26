@@ -6,6 +6,19 @@ from uuid import UUID
 Message = dict[str, str]
 
 
+class RequiredBudgetExceeded(ValueError):
+    """Точное превышение обязательной части по оценке общего сборщика."""
+
+    def __init__(self, required: int, budget: int, message: str):
+        super().__init__(message)
+        self.required = required
+        self.budget = budget
+        self.deficit = required - budget
+
+    def __reduce__(self):
+        return type(self), (self.required, self.budget, str(self)), self.__dict__
+
+
 @dataclass(frozen=True)
 class SearchMaterial:
     """Проверенный кандидат со сформированным заголовком и текстом."""
@@ -117,7 +130,7 @@ def build_messages(*, instruction: str, history: list[Message], materials: str,
     if not fits:
         extra = (f"История, покрывающая закрепления ≈{minimum_history:,}. "
                  if minimum_history else "История не учитывалась. ")
-        raise ValueError(
+        raise RequiredBudgetExceeded(minimum, budget,
             f"Инструкция, материалы и задача ≈{minimum:,} токенов > бюджета {budget:,}. "
             f"Превышение ≈{minimum - budget:,} токенов. "
             f"Инструкция ≈{system_cost:,}, материалы ≈{minimum_material:,}, задача ≈{task_cost:,}. "

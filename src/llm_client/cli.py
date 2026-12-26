@@ -139,6 +139,130 @@ def independent_review(project_id: UUID = typer.Option(...), candidate: Path = t
         raise typer.BadParameter(str(exc)) from None
 
 
+@app.command("decomposition-plan")
+def decomposition_plan(requirements: Path = typer.Option(..., help="Независимый список требований JSON"),
+                       plan: Path = typer.Option(..., help="Предложенные подзадачи JSON")):
+    """Проверить декомпозицию и показать порядок; без выполнения и без модели."""
+    from llm_client.decomposition import DecompositionPlan, PlanError
+    try:
+        checked = DecompositionPlan.load(requirements, plan)
+    except PlanError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    # В CLI показываем позиции, а не произвольный текст предложенного плана.
+    positions = {s.id: i for i, s in enumerate(checked.subtasks, 1)}
+    requirements_pos = {r.id: i for i, r in enumerate(checked.requirements, 1)}
+    typer.echo(f"План проверен: требований {len(checked.requirements)}, подзадач {len(checked.subtasks)}.")
+    typer.echo("Порядок подзадач (номера в JSON): " + ", ".join(str(positions[i]) for i in checked.order))
+    for task in checked.ordered_subtasks():
+        refs = ", ".join(str(requirements_pos[r]) for r in task.requirements)
+        typer.echo(f"Подзадача {positions[task.id]}: требования {refs}")
+    typer.echo("Выполнение не запускалось.")
+
+
+@app.command("decomposition-materials")
+def decomposition_materials(requirements: Path = typer.Option(...), plan: Path = typer.Option(...),
+                            materials: Path = typer.Option(..., help="Независимые обязательные и необязательные якоря JSON"),
+                            project_id: UUID = typer.Option(...), session_id: UUID = typer.Option(...),
+                            database: Path = DEFAULT_DATABASE, base_dir: Optional[Path] = None,
+                            model: Optional[str] = None, context: str = "default",
+                            preset: Optional[str] = None, prompt: Optional[str] = None,
+                            search_limit: int = 20):
+    """Проверить материалы и бюджет каждого шага без исполнения и модели."""
+    from llm_client.decomposition import PlanError
+    from llm_client.decomposition_materials import MaterialPlanner
+    try:
+        planner = MaterialPlanner(database, **({"base_dir": base_dir} if base_dir is not None else {}))
+        result = planner.prepare_files(requirements, plan, materials, project_id=project_id,
+                                       session_id=session_id, model=model, context=context,
+                                       preset=preset, prompt=prompt, search_limit=search_limit)
+    except PlanError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    # Порядок проверки топологический, но номера относятся к тому же
+    # исходному JSON, что и в команде decomposition-plan.
+    typer.echo("Порядок подзадач (номера в JSON): " + ", ".join(str(step.plan_position) for step in result.steps))
+    for step in result.steps:
+        title = f"Подзадача {step.plan_position}: "
+        if step.status == "missing":
+            typer.echo(title + "не найдены обязательные материалы.")
+        elif step.status == "budget":
+            typer.echo(title + f"обязательная часть ≈{step.required_tokens:,} > бюджета {step.prompt_budget:,}; "
+                       f"дефицит ≈{step.deficit:,} токенов.")
+        else:
+            typer.echo(title + f"материалы готовы; ≈{step.estimated_tokens:,} / {step.prompt_budget:,} токенов "
+                       f"(обязательные ≈{step.required_tokens:,}).")
+            for item in step.required_files:
+                typer.echo(f"  обязательный файл: {item.path}")
+            scope = {item.path: item.reason for item in step.optional_scope}
+            typer.echo(f"  необязательная область поиска: {len(scope)} файлов")
+            for decision in step.search.decisions:
+                relation = {"related": "связь индекса", "explicit": "явный необязательный файл"}.get(scope.get(decision.path), "")
+                label = f"{decision.path} ({relation}) | " if relation else (
+                    f"{decision.path} | " if decision.path is not None else "")
+                typer.echo(f"  {label}{decision.chunk_id}: {decision.explanation}")
+        for issue in step.issues:
+            group = "обязательный" if issue.required else "необязательный"
+            reason = "неоднозначный символ" if issue.reason == "ambiguous" else "нет разрешённого актуального источника"
+            typer.echo(f"  {group} якорь {issue.position}: {reason}")
+    typer.echo("Все материалы готовы к предпросмотру." if result.ready else "Материалы не готовы для всех шагов.")
+    typer.echo("Выполнение не запускалось.")
+    if not result.ready:
+        raise typer.Exit(1)
+
+
+@app.command("decomposition-run")
+def decomposition_run(requirements: Path = typer.Option(...), plan: Path = typer.Option(...),
+                      materials: Path = typer.Option(...), assembly: Path = typer.Option(...),
+                      project_id: UUID = typer.Option(...), session_id: UUID = typer.Option(...),
+                      database: Path = DEFAULT_DATABASE, base_dir: Optional[Path] = None,
+                      model: Optional[str] = None, context: str = "default",
+                      preset: Optional[str] = None, prompt: Optional[str] = None,
+                      search_limit: int = 20, max_requests: int = 128,
+                      max_tokens: Optional[int] = None, max_seconds: int = 3600,
+                      max_cost_usd_nano: Optional[int] = None,
+                      execute: bool = typer.Option(False, "--execute", help="Явно разрешить запросы выбранной модели"),
+                      show_result: bool = typer.Option(False, "--show-result", help="Показать полный собранный JSON")):
+    """Собрать предложения подзадач без записи в проект и исполнения кода."""
+    import json
+    from dataclasses import asdict
+    from llm_client.decomposition import PlanError
+    from llm_client.decomposition_runner import DecompositionRunner
+    from llm_client.workflow import WorkflowLimits
+    if not execute:
+        raise typer.BadParameter("Для запуска требуется явный --execute; для предпросмотра используется decomposition-materials.")
+    try:
+        runner = DecompositionRunner(database, **({"base_dir": base_dir} if base_dir is not None else {}))
+        result = runner.run_files(requirements, plan, materials, assembly, project_id=project_id,
+                                  session_id=session_id, model=model, context=context, preset=preset,
+                                  prompt=prompt, search_limit=search_limit,
+                                  limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
+    except PlanError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    except (ValueError, OSError):
+        raise typer.BadParameter("Не удалось подготовить безопасную сборку; проверьте параметры.") from None
+    typer.echo("Порядок подзадач (номера в JSON): " + ", ".join(str(s.plan_position) for s in result.steps))
+    for step in result.steps:
+        label = f"Подзадача {step.plan_position}: {step.status}"
+        if step.error_code:
+            label += f" ({step.error_code})"
+        if step.deficit:
+            label += f"; дефицит ≈{step.deficit:,} токенов"
+        typer.echo(label)
+    typer.echo(f"Сборка: {result.status}; вызовов провайдера {result.provider_calls}; "
+               f"токенов {result.total_tokens if result.total_tokens is not None else 'нет данных'}; "
+               f"стоимость (нано-USD) {result.cost_usd_nano if result.cost_usd_nano is not None else 'нет данных'}.")
+    if result.error_code:
+        typer.echo(result.error_code)
+    if result.assembled:
+        typer.echo(f"Формальные якоря требований: {len(result.coverage)}/{result.requirement_count}; "
+                   f"сверено интерфейсов {result.interfaces_checked}.")
+        if show_result:
+            typer.echo(json.dumps({"files": [asdict(f) for f in result.files],
+                                   "coverage": [asdict(e) for e in result.coverage]}, ensure_ascii=False))
+    typer.echo("Код не исполнялся; тесты предложения не запускались.")
+    if not result.assembled:
+        raise typer.Exit(1)
+
+
 @app.command("index")
 def update_index(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
                  force: bool = typer.Option(False, "--force")):
