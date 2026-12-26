@@ -66,7 +66,7 @@ class RequestRepository(Protocol):
         """Обновить поисковые решения текущей попытки при совпадении статуса."""
         ...
     def transition(self, expected: RequestStatus, state: RequestState, *,
-                   search_plan: SearchPlan | None = None) -> bool:
+                   search_plan: SearchPlan | None = None, history_summary: dict | None = None) -> bool:
         """Изменить статус только при совпадении текущего с expected."""
         ...
 
@@ -77,6 +77,10 @@ class ContextRepository(Protocol):
         ...
 
     def list_fragments(self, request_id: UUID) -> list[ContextFragment]: ...
+
+    def verified_fragments(self, request_id: UUID) -> list[ContextFragment] | None:
+        """None означает, что полнота исторического набора не подтверждена."""
+        ...
 
     def get_or_create_blob(self, project_id: UUID, sha256: str, content: bytes) -> UUID: ...
 

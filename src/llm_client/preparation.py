@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from .context.builder import build_messages
+from .context.summary import HistorySummary, validate_summary
+from .context.summary_sources import verify_revisions
 from .file_policy import FilePolicy
 from .project_loader import common_root, file_label, read_source, render_materials, split_source
 from .pricing import Tariff, calculate_cost_details, usage_for_tariff
@@ -84,7 +86,8 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                     snapshot_enabled: bool = False, stream: bool = False,
                     overrides: dict | None = None, tariff: Tariff | None = None, log=print,
                     prompt_name: str | None = None, include_history: bool = True,
-                    search_request: SearchRequest | None = None) -> RequestData:
+                    search_request: SearchRequest | None = None,
+                    history_summary: str | HistorySummary | None = None) -> RequestData:
     """None вместо списка файлов сохраняет выбор сессии. JSON-история не имеет UUID."""
     params = generation_parameters(profile, stream, {} if overrides is None else overrides)
     budget = profile.usable_context - params["max_tokens"]
@@ -98,6 +101,28 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
         if request_id is not None:
             raise ValueError("Для регистрации требуется сессия с UUID")
         transport = history
+
+    if not include_history:
+        history_summary = None
+    elif isinstance(history_summary, str):
+        history_summary = HistorySummary(history_summary)
+    if history_summary and history_summary.last_sequence_number:
+        size = history_summary.last_sequence_number
+        scope = {}
+        if isinstance(history, SessionState):
+            scope = dict(project_id=history.info.project_id, session_id=history.info.id,
+                         revision=history.info.revision, message_ids=tuple(m.id for m in history.messages[:size]))
+        else:
+            scope = dict(revision=len(transport)//2)
+        try:
+            revisions = verify_revisions(history_summary.source_hashes, root, files is None, profile.api_key_env)
+            if not validate_summary(history_summary, revisions, transport[:size], **scope):
+                history_summary = None
+            else:
+                for message in transport[:size]:
+                    policy.check_text(message["content"], "история")
+        except (ValueError, OSError, TypeError):
+            history_summary = None
 
     paths = list(dict.fromkeys(policy.require(path) for path in files or ()))
     root = root.resolve() if root is not None else common_root(paths)
@@ -149,6 +174,7 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
         search_materials=retrieval.materials if retrieval is not None else (),
         history_ids=tuple(msg.id for msg in history.messages)
         if isinstance(history, SessionState) and include_history else (),
+        history_summary=history_summary if include_history else None,
     )
     search_plan, search_hits, verification_hits, decision_hits = None, (), (), ()
     if retrieval is not None:
@@ -183,7 +209,19 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
     ids = ()
     if isinstance(history, SessionState):
         ids = tuple(item.id for item in history.messages[skipped:])
+    summary = prepared.summary
+    summary_info = None
+    if summary is not None:
+        summary_info = dict(
+            version=summary.version, sha256=sha256(summary.summary_text.encode()).hexdigest(),
+            covered_ids=[str(mid) for mid in summary.covered_message_ids],
+            pairs=summary.covered_pair_keys, source_hashes=summary.source_hashes,
+            project_id=str(summary.project_id) if summary.project_id else None,
+            session_id=str(summary.session_id) if summary.session_id else None,
+            revision=summary.revision, covered_messages=summary.last_sequence_number,
+        )
     metadata = PlanMetadata(
+        history_summary=summary_info,
         builder_version=BUILDER_VERSION, instruction_sha256=sha256(instruction.encode()).hexdigest(),
         message_ids=ids, prompt_budget=budget, tokenizer=TOKENIZER, tokenizer_safety=profile.tokenizer_safety,
         context=profile.context, preset=profile.preset, tariff=tariff,

@@ -273,6 +273,8 @@ class SQLRequestRepository(_Repository):
     def reserve(self, request: e.PreparedRequest, created_at: datetime) -> tuple[e.RequestState, bool]:
         _check_parameters(request.parameters)
         metadata = asdict(request.plan_metadata)
+        # Подробности исторических источников публикуются только вместе с ответом.
+        metadata.pop("history_summary")
         if metadata["search"] is None:
             # Прежние планы не требуют новых полей или миграции.
             metadata.pop("search")
@@ -312,7 +314,7 @@ class SQLRequestRepository(_Repository):
         return self.db.execute(stmt).rowcount == 1
 
     def transition(self, expected: Status, state: e.RequestState, *,
-                   search_plan: e.SearchPlan | None = None) -> bool:
+                   search_plan: e.SearchPlan | None = None, history_summary: dict | None = None) -> bool:
         failures = {Status.FAILED, Status.CANCELLED, Status.INTERRUPTED}
         allowed = {Status.PENDING: failures | {Status.RUNNING},
                    Status.RUNNING: failures | {Status.COMPLETED}}
@@ -320,6 +322,8 @@ class SQLRequestRepository(_Repository):
             return False
         changes = dict(status=state.status.value)
         metadata_parts = []
+        if state.status == Status.COMPLETED and history_summary is not None:
+            metadata_parts.extend(("$.history_summary", sa.func.json(json.dumps(history_summary, ensure_ascii=False))))
         if search_plan is not None:
             metadata_parts.extend(("$.search", sa.func.json(json.dumps(self._search_record(search_plan),
                                                                         ensure_ascii=False))))
@@ -347,6 +351,13 @@ class SQLRequestRepository(_Repository):
         return updated
 
 
+def _fragment_digest(fragments):
+    """Фиксируем и пустой набор. Удаление строк не должно выглядеть как запрос без файлов."""
+    rows = [(f.position, f.relative_path, f.sha256, f.encoding, f.start_line, f.end_line,
+             f.start_column, f.char_count) for f in sorted(fragments, key=lambda f: f.position)]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
 class SQLContextRepository(_Repository):
     def add(self, request_id: UUID, fragments: tuple[e.ContextFragment, ...]) -> None:
         project = self.db.execute(sa.select(m.Project.id, m.Project.snapshot_enabled)
@@ -364,6 +375,15 @@ class SQLContextRepository(_Repository):
                 raise StorageConflict("Недопустимый снимок для проекта или версии файла")
         self.db.add_all(m.RequestContext(request_id=request_id, **asdict(f)) for f in fragments)
         self.db.flush()
+        self.db.execute(sa.update(m.LLMRequest).where(m.LLMRequest.id == request_id).values(
+            plan_metadata=sa.func.json_set(m.LLMRequest.plan_metadata, "$.fragment_digest",
+                                           _fragment_digest(fragments))))
+
+    def verified_fragments(self, request_id: UUID) -> list[e.ContextFragment] | None:
+        digest = self.db.scalar(sa.select(m.LLMRequest.plan_metadata["fragment_digest"].as_string())
+                                .where(m.LLMRequest.id == request_id, m.LLMRequest.status == Status.COMPLETED.value))
+        fragments = self.list_fragments(request_id)
+        return fragments if digest == _fragment_digest(fragments) else None
 
     def list_fragments(self, request_id: UUID) -> list[e.ContextFragment]:
         rows = self.db.scalars(sa.select(m.RequestContext).where(

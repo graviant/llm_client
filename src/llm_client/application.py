@@ -16,6 +16,8 @@ from .catalog import (
     selection_path,
 )
 from .context.history import Session
+from .context.summary import HistorySummary
+from .context.summary_sources import prepare_summary, verify_summary
 from .execution import SessionExecution, StoredSession
 from .file_policy import ContextChanged, FilePolicy
 from .json_import import ImportResult, import_json
@@ -61,6 +63,7 @@ class TaskRequest:
     search_limit: int = 20
     search_pin: Sequence[UUID | str] = ()
     search_exclude: Sequence[UUID | str] = ()
+    history_summary: bool | str = False
 
 
 @dataclass
@@ -92,6 +95,8 @@ class ContextPlan:
     provider: str = "openai_compat"
     search: SearchPlan | None = None
     prepared_file_count: int | None = None
+    summary_pairs: int = 0
+    summary_sha256: str | None = None
 
     @property
     def material_file_count(self) -> int:
@@ -336,6 +341,8 @@ class LLMClient:
             send_guard: Callable[[], float | None] | None = None) -> TaskResult | ContextPlan | RequestState:
         if any(type(value) is not bool for value in (request.include_history, request.search, request.search_all_sessions)):
             raise InputError("Флаги истории и поиска должны быть логическими значениями")
+        if type(request.history_summary) not in (bool, str):
+            raise InputError("history_summary должен быть флагом или текстом")
         if type(request.search_limit) is not int or not 1 <= request.search_limit <= 1000:
             raise InputError("search_limit должен быть целым числом от 1 до 1000")
         def ids(values):
@@ -412,9 +419,16 @@ class LLMClient:
                 all_sessions=request.search_all_sessions, limit=request.search_limit,
                 pinned=pinned, excluded=excluded, api_key_env=profile.api_key_env,
             )
+        summary = None
+        if request.include_history and request.history_summary:
+            if request.history_summary is True:
+                summary = prepare_summary(session, execution, root, request.no_files, profile.api_key_env)
+            else:
+                # Текст пользователя не доказывает покрытие ни одной пары.
+                summary = HistorySummary(request.history_summary)
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
                                       old_files, request_id, snapshots, prompt_name, request.include_history,
-                                      search_request)
+                                      search_request, summary)
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
             if not (request.new_session and request.dry_run):
@@ -455,7 +469,9 @@ class LLMClient:
             try:
                 if plan != expected_plan:
                     raise ContextChanged("План изменён")
-                if search_request is not None:
+                if plan.summary_pairs:
+                    verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
+                if search_request is not None or plan.summary_pairs:
                     latest = FilePolicy(profile.api_key_env)
                     _, current_prompt = PromptCatalog(self.base_dir, latest).load(prompt_name)
                     if sha256(current_prompt.encode("utf-8")).hexdigest() != data.metadata.instruction_sha256:
@@ -466,7 +482,7 @@ class LLMClient:
                         latest.check_text(text, "задача")
                         if text != task:
                             raise ContextChanged("Задача изменена")
-                    if execution is not None:
+                    if execution is not None and not plan.summary_pairs:
                         current_project, current_state, _ = execution.load(None)
                         if Path(current_project.root_path) != root or current_state.info.revision != session.info.revision:
                             raise ContextChanged("Проект или диалог изменился")
@@ -488,7 +504,10 @@ class LLMClient:
                         raise ContextChanged("Поисковые материалы изменились")
                 for message in wire:
                     FilePolicy(profile.api_key_env).check_text(message["content"], "контекст запроса")
-            except (ValueError, OSError, UnicodeError):
+                # При чтении текущих файлов или поиска могли измениться старые источники.
+                if plan.summary_pairs:
+                    verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
+            except (ValueError, OSError, UnicodeError, TypeError, KeyError):
                 final_search()
                 raise ContextChanged("Контекст изменился или недоступен. Постройте план заново.") from None
             return canonical_search
@@ -505,6 +524,8 @@ class LLMClient:
         self._log_plan(plan)
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
+            if plan.summary_pairs:
+                verify_context()
             return plan
 
         if before_send is not None:
@@ -636,7 +657,8 @@ class LLMClient:
             if not path.is_file():
                 raise InputError(f'Файл из набора не найден: {path}. Задайте набор заново через --project или --files.')
 
-        if root is None:
+        # Пустой выбор не задаёт корень проекта для диалога JSON.
+        if root is None and file_set:
             root = self.base_dir if all(p.is_relative_to(self.base_dir) for p in file_set) else common_root(file_set)
 
         self._log(f'[files] {source}: {len(file_set)}')
@@ -646,14 +668,15 @@ class LLMClient:
                     session: Session | SessionState, send: list[Path] | None, policy: FilePolicy,
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
                     snapshots: bool, prompt_name: str, include_history: bool,
-                    search_request: SearchRequest | None = None) -> tuple[ContextPlan, RequestData]:
+                    search_request: SearchRequest | None = None,
+                    history_summary: HistorySummary | None = None) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
         tariff = load_tariff(config_dir(self.base_dir) / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
                                policy=policy, log=self._log, prompt_name=prompt_name, include_history=include_history,
-                               search_request=search_request)
+                               search_request=search_request, history_summary=history_summary)
         send = list(send or ())
         meta = data.metadata
         costs = meta.tokens_by_section
@@ -669,6 +692,8 @@ class LLMClient:
             instruction_tokens=costs["system"], context_window=profile.context_window,
             source_hashes=tuple(item.sha256 for item in data.selected_files or ()), provider=profile.provider,
             search=meta.search,
+            summary_pairs=meta.history_summary["covered_messages"] // 2 if meta.history_summary else 0,
+            summary_sha256=meta.history_summary["sha256"] if meta.history_summary else None,
             prepared_file_count=len({fragment.relative_path for fragment in data.fragments}),
         )
         return plan, data
@@ -686,8 +711,10 @@ class LLMClient:
         self._log('[generation] ' + ', '.join(f'{key}={value}' for key, value in sorted(params.items())))
         self._log(f'[context] рабочий лимит {plan.usable_context:,}, резерв ответа {plan.max_output:,}, '
                   f'бюджет входа {plan.prompt_budget:,}')
+        if plan.summary_sha256:
+            self._log(f'[history] резюме охватывает пар: {plan.summary_pairs}')
         self._log(f'[history] пар в диалоге: {plan.history_pairs_total}, '
-                  f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped}')
+                  f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped - plan.summary_pairs}')
         self._log(f'[prompt] {plan.prompt_name} | SHA-256={plan.instruction_sha256} | '
                   f'оценка ≈{plan.instruction_tokens:,} токенов')
         if plan.search is not None:
@@ -721,6 +748,8 @@ class LLMClient:
         if plan.tariff is not None:
             billing.update(tariff=asdict(plan.tariff), cached_tokens=res.usage.cached, cost_usd_nano=cost)
         session.add_turn(task, labels, answer,
+                         source_hashes=list(plan.source_hashes),
+                         project_root_sha256=sha256(str(session.project_root).encode()).hexdigest(),
                          profile=plan.profile, model=plan.model,
                          finish_reason=reason, usage=res.usage.legacy_json(), **billing)
         backup = session.save(stamp)

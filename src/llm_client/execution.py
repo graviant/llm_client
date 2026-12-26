@@ -75,7 +75,10 @@ class SessionExecution:
             return self._current(work, state.id)
 
     @staticmethod
-    def _transition(work, expected, state, search_plan=None):
+    def _transition(work, expected, state, search_plan=None, history_summary=None):
+        if history_summary is not None:
+            return work.requests.transition(expected, state, search_plan=search_plan,
+                                            history_summary=history_summary)
         # Старые пользовательские реализации хранилища в ручном режиме
         # продолжают вызываться по прежнему контракту.
         if search_plan is None:
@@ -96,6 +99,9 @@ class SessionExecution:
         request = data.request
         if request is None:
             raise ValueError("Нет подготовленного запроса")
+        summary_info = request.plan_metadata.history_summary
+        if summary_info is not None:
+            request = replace(request, plan_metadata=replace(request.plan_metadata, history_summary=None))
         stored_search = request.plan_metadata.search
         if final_search is not None and stored_search is not None:
             # Резервируем UUID до проверки, но не сохраняем координаты и
@@ -189,9 +195,15 @@ class SessionExecution:
             number = history.messages[-1].sequence_number + 1 if history.messages else 1
             question = Message(uuid4(), number, "user", task, pending.created_at, request.id)
             answer = Message(uuid4(), number + 1, "assistant", response.content, final.finished_at, request.id)
+            if summary_info is not None and context_guard is not None:
+                # После ответа сохраняем историю, но не публикуем отозванные сведения.
+                try:
+                    context_guard()
+                except Exception:
+                    summary_info = None
             final_metadata = final_search() if final_search else None
             with self.factory() as work:
-                if not self._transition(work, Status.RUNNING, final, final_metadata):
+                if not self._transition(work, Status.RUNNING, final, final_metadata, summary_info):
                     return self._current(work, request.id)
                 work.sessions.append_turn(request.session_id, request.revision,
                                           question, answer, data.selected_files)

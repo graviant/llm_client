@@ -178,6 +178,7 @@ class PlanMetadata:
     tariff: Tariff | None = None
     prompt_name: str | None = None
     search: SearchPlan | None = None
+    history_summary: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -22,6 +22,7 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
     ap.add_argument('--files', type=Path, nargs='+', default=(), help='Заменить набор файлов: указанные файлы')
     ap.add_argument('--add', type=Path, nargs='+', default=(), help='Добавить файлы к текущему набору')
     ap.add_argument('--no-files', action='store_true', help='Не читать и не отправлять файлы в этом запросе')
+    ap.add_argument('--history-summary', action='store_true', help='Сжать старую историю, оставив две последние пары')
     ap.add_argument('--search', action='store_true', help='Явно дополнить контекст локальным поиском SQLite')
     ap.add_argument('--search-all-sessions', action='store_true', help='Искать также в других диалогах проекта')
     ap.add_argument('--search-limit', type=int, default=20, help='Число автоматических кандидатов (1–1000)')
