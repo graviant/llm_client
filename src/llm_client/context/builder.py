@@ -142,7 +142,8 @@ def build_messages(*, instruction: str, history: list[Message], materials: str,
     accepted = retained(pinned, history_set, history_pairs)
     reasons = {item.id: "pinned" if item in accepted else "duplicate_history" for item in pinned}
     seen = {item.duplicate_key for item in accepted}
-    question, data, data_cost = form(accepted)
+    if accepted != pinned:
+        question, data, data_cost = form(accepted)
     for item in search_materials:
         if item.pinned:
             continue

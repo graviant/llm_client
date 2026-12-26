@@ -104,7 +104,7 @@ def selection_path(base: Path, database: Path) -> Path:
 def open_database(path: Path):
     """Подключиться к готовой БД. Опечатка в пути не должна создавать пустой файл."""
     from sqlalchemy.exc import SQLAlchemyError
-    from .storage.database import create_session_factory, create_sqlite_engine
+    from .storage.database import SUPPORTED_REVISIONS, create_session_factory, create_sqlite_engine
     from .storage.sqlalchemy_uow import create_uow_factory
 
     if not path.is_file():
@@ -113,7 +113,7 @@ def open_database(path: Path):
     try:
         with engine.connect() as conn:
             revision = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        if revision not in {"0001", "0002", "0003", "0004", "0005"}:
+        if revision not in SUPPORTED_REVISIONS:
             raise InputError("Версия схемы не поддерживается. Проверьте миграции Alembic")
         return create_uow_factory(create_session_factory(engine)), engine.dispose
     except SQLAlchemyError:
