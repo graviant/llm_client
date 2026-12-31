@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import UUID
 
 from llm_client import InputError, LLMClient, RequestState, RequestStatus, TaskRequest, TaskResult
+from llm_client.context.summary import DEFAULT_LEVEL, LEVELS
 from llm_client.pricing import format_cost, calculate_cost_details, format_cost_reason
 
 
@@ -22,7 +23,9 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
     ap.add_argument('--files', type=Path, nargs='+', default=(), help='Заменить набор файлов: указанные файлы')
     ap.add_argument('--add', type=Path, nargs='+', default=(), help='Добавить файлы к текущему набору')
     ap.add_argument('--no-files', action='store_true', help='Не читать и не отправлять файлы в этом запросе')
-    ap.add_argument('--history-summary', action='store_true', help='Сжать старую историю, оставив две последние пары')
+    ap.add_argument('--history-summary', nargs='?', const=DEFAULT_LEVEL, choices=LEVELS,
+                    help='Сжать старую историю, оставив две последние пары: strong (сильно), '
+                         'medium (по умолчанию) или light (почти без сокращения)')
     ap.add_argument('--search', action='store_true', help='Явно дополнить контекст локальным поиском SQLite')
     ap.add_argument('--search-all-sessions', action='store_true', help='Искать также в других диалогах проекта')
     ap.add_argument('--search-limit', type=int, default=20, help='Число автоматических кандидатов (1–1000)')
@@ -33,6 +36,8 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
     ap.add_argument('--dry-run', action='store_true', help='Показать запрос без обращения к API')
     args = ap.parse_args(argv)
     database = vars(args).pop("database")
+    args.history_summary_level = args.history_summary
+    args.history_summary = args.history_summary is not None
     if client is not None and database is not None:
         ap.error("При переданном клиенте путь к БД задаётся в LLMClient")
     try:

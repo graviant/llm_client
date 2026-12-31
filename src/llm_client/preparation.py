@@ -213,7 +213,7 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
     summary_info = None
     if summary is not None:
         summary_info = dict(
-            version=summary.version, sha256=sha256(summary.summary_text.encode()).hexdigest(),
+            version=summary.version, level=summary.level, sha256=sha256(summary.summary_text.encode()).hexdigest(),
             covered_ids=[str(mid) for mid in summary.covered_message_ids],
             pairs=summary.covered_pair_keys, source_hashes=summary.source_hashes,
             project_id=str(summary.project_id) if summary.project_id else None,

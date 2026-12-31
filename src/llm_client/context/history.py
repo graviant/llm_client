@@ -19,6 +19,12 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def source_manifest_digest(owner: str, files: list[str], hashes: list[str]) -> str:
+    """Отпечаток упорядоченных источников пары, включая пустой набор."""
+    data = json.dumps([owner, files, hashes], separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class Session:
     path: Path
@@ -97,5 +103,8 @@ class Session:
 
     def add_turn(self, task: str, sent_files: list[str], answer: str, **meta) -> None:
         now = datetime.now().isoformat(timespec="seconds")
+        if "project_root_sha256" in meta and "source_hashes" in meta:
+            meta["source_manifest_sha256"] = source_manifest_digest(
+                meta["project_root_sha256"], sent_files, meta["source_hashes"])
         self.messages.append({"role": "user", "content": task, "files": sent_files, "time": now})
         self.messages.append({"role": "assistant", "content": answer, "time": now, **meta})

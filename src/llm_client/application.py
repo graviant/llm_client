@@ -16,7 +16,7 @@ from .catalog import (
     selection_path,
 )
 from .context.history import Session
-from .context.summary import HistorySummary
+from .context.summary import DEFAULT_LEVEL, LEVELS, HistorySummary
 from .context.summary_sources import prepare_summary, verify_summary
 from .execution import SessionExecution, StoredSession
 from .file_policy import ContextChanged, FilePolicy
@@ -36,6 +36,14 @@ from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import SearchPlan, StoredAnswer
 from .usage import UsageComparison, usage_record
+
+
+def _file_digest(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,7 @@ class TaskRequest:
     search_pin: Sequence[UUID | str] = ()
     search_exclude: Sequence[UUID | str] = ()
     history_summary: bool | str = False
+    history_summary_level: str | None = None  # strong, medium или light. None означает medium
 
 
 @dataclass
@@ -97,6 +106,7 @@ class ContextPlan:
     prepared_file_count: int | None = None
     summary_pairs: int = 0
     summary_sha256: str | None = None
+    summary_level: str | None = None
 
     @property
     def material_file_count(self) -> int:
@@ -343,6 +353,11 @@ class LLMClient:
             raise InputError("Флаги истории и поиска должны быть логическими значениями")
         if type(request.history_summary) not in (bool, str):
             raise InputError("history_summary должен быть флагом или текстом")
+        if request.history_summary_level is not None:
+            if request.history_summary_level not in LEVELS:
+                raise InputError("history_summary_level должен быть одним из: " + ", ".join(LEVELS))
+            if request.history_summary is not True:
+                raise InputError("history_summary_level требует history_summary=True")
         if type(request.search_limit) is not int or not 1 <= request.search_limit <= 1000:
             raise InputError("search_limit должен быть целым числом от 1 до 1000")
         def ids(values):
@@ -422,7 +437,8 @@ class LLMClient:
         summary = None
         if request.include_history and request.history_summary:
             if request.history_summary is True:
-                summary = prepare_summary(session, execution, root, request.no_files, profile.api_key_env)
+                summary = prepare_summary(session, execution, root, request.no_files, profile.api_key_env,
+                                          request.history_summary_level or DEFAULT_LEVEL)
             else:
                 # Текст пользователя не доказывает покрытие ни одной пары.
                 summary = HistorySummary(request.history_summary)
@@ -465,23 +481,42 @@ class LLMClient:
                     plan.search = expected_plan.search = canonical_search
             return canonical_search
 
+        # Доступ проверяется независимо от того, удалось ли сжать историю.
+        prompt_path = self.base_dir / "prompts" / f"{prompt_name}.md"
+        task_path = None
+        if request.task is None:
+            task_path = Path(request.task_file) if request.task_file is not None else self.base_dir / "task.md"
+        inputs = [prompt_path] if task_path is None else [prompt_path, task_path]
+        revisions = list(data.manual_hashes)
+        if plan.summary_pairs:
+            revisions.extend((root / name, digest) for name, digest in summary.source_hashes)
+        revisions.extend((root / hit.path, hit.source_sha256) for hit in data.verification_hits if hit.path)
+        expected_sources = tuple(dict.fromkeys(revisions))
+        check_content = search_request is not None or request.history_summary is True
+
+        def verify_inputs():
+            latest = FilePolicy(profile.api_key_env)
+            _, current_prompt = PromptCatalog(self.base_dir, latest).load(prompt_name)
+            if sha256(current_prompt.encode("utf-8")).hexdigest() != data.metadata.instruction_sha256:
+                raise ContextChanged("Инструкция изменена")
+            if task_path is not None:
+                text = latest.require(task_path).read_text("utf-8-sig").strip()
+                latest.check_text(text, "задача")
+                if text != task:
+                    raise ContextChanged("Задача изменена")
+
         def verify_context():
             try:
                 if plan != expected_plan:
                     raise ContextChanged("План изменён")
+                stamps = {}
+                if check_content:
+                    initial = FilePolicy(profile.api_key_env)
+                    for path, _ in expected_sources:
+                        stamps[path] = initial.require(path).stat()
                 if plan.summary_pairs:
                     verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
                 if search_request is not None or plan.summary_pairs:
-                    latest = FilePolicy(profile.api_key_env)
-                    _, current_prompt = PromptCatalog(self.base_dir, latest).load(prompt_name)
-                    if sha256(current_prompt.encode("utf-8")).hexdigest() != data.metadata.instruction_sha256:
-                        raise ContextChanged("Инструкция изменена")
-                    if request.task is None:
-                        task_path = Path(request.task_file) if request.task_file is not None else self.base_dir / "task.md"
-                        text = latest.require(task_path).read_text("utf-8-sig").strip()
-                        latest.check_text(text, "задача")
-                        if text != task:
-                            raise ContextChanged("Задача изменена")
                     if execution is not None and not plan.summary_pairs:
                         current_project, current_state, _ = execution.load(None)
                         if Path(current_project.root_path) != root or current_state.info.revision != session.info.revision:
@@ -495,18 +530,33 @@ class LLMClient:
                             raise ContextChanged("Файл изменён")
                     if not sanitize_search():
                         raise ContextChanged("Поисковые материалы изменились")
-                    for path, digest in data.manual_hashes:
-                        if current_source(path, profile.api_key_env).sha256 != digest:
-                            raise ContextChanged("Файл изменён")
-                    # Повторный проход нужен, если правила были изменены
-                    # при чтении другого источника после первого прохода.
-                    if data.manual_hashes and not sanitize_search():
-                        raise ContextChanged("Поисковые материалы изменились")
                 for message in wire:
                     FilePolicy(profile.api_key_env).check_text(message["content"], "контекст запроса")
-                # При чтении текущих файлов или поиска могли измениться старые источники.
                 if plan.summary_pairs:
                     verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
+                if check_content:
+                    # После чтения истории сверяем байты, даже если длина и время
+                    # записи совпали. Повторно декодировать исходники не требуется.
+                    for path, digest in expected_sources:
+                        checked = FilePolicy(profile.api_key_env).require(path)
+                        if checked != path or _file_digest(checked) != digest:
+                            raise ContextChanged("Источник изменён во время проверки")
+                    if data.manual_hashes and not sanitize_search():
+                        raise ContextChanged("Поисковые материалы изменились")
+                verify_inputs()
+                # Новая политика после всех чтений, в том числе при обычном
+                # отборе пар, отказе генератора и повторной попытке транспорта.
+                final_policy = FilePolicy(profile.api_key_env)
+                for path in inputs:
+                    final_policy.require(path)
+                for path, _ in expected_sources:
+                    if final_policy.require(path) != path or not path.is_file():
+                        raise ContextChanged("Изменился путь источника")
+                    if path in stamps:
+                        before, after = stamps[path], path.stat()
+                        if (before.st_ino != after.st_ino or before.st_dev != after.st_dev
+                                or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+                            raise ContextChanged("Источник изменён во время проверки")
             except (ValueError, OSError, UnicodeError, TypeError, KeyError):
                 final_search()
                 raise ContextChanged("Контекст изменился или недоступен. Постройте план заново.") from None
@@ -524,8 +574,7 @@ class LLMClient:
         self._log_plan(plan)
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
-            if plan.summary_pairs:
-                verify_context()
+            verify_context()
             return plan
 
         if before_send is not None:
@@ -694,6 +743,8 @@ class LLMClient:
             search=meta.search,
             summary_pairs=meta.history_summary["covered_messages"] // 2 if meta.history_summary else 0,
             summary_sha256=meta.history_summary["sha256"] if meta.history_summary else None,
+            summary_level=(meta.history_summary["level"]
+                           if meta.history_summary and meta.history_summary["covered_messages"] else None),
             prepared_file_count=len({fragment.relative_path for fragment in data.fragments}),
         )
         return plan, data
@@ -712,7 +763,8 @@ class LLMClient:
         self._log(f'[context] рабочий лимит {plan.usable_context:,}, резерв ответа {plan.max_output:,}, '
                   f'бюджет входа {plan.prompt_budget:,}')
         if plan.summary_sha256:
-            self._log(f'[history] резюме охватывает пар: {plan.summary_pairs}')
+            self._log(f'[history] резюме охватывает пар: {plan.summary_pairs}'
+                      + (f', уровень: {plan.summary_level}' if plan.summary_level else ''))
         self._log(f'[history] пар в диалоге: {plan.history_pairs_total}, '
                   f'включено: {plan.history_pairs_included}, пропущено: {plan.history_pairs_skipped - plan.summary_pairs}')
         self._log(f'[prompt] {plan.prompt_name} | SHA-256={plan.instruction_sha256} | '

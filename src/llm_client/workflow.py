@@ -16,7 +16,7 @@ from openai import APIStatusError
 
 from .application import ContextPlan, LLMClient, TaskRequest
 from .catalog import InputError, parse_id
-from .file_policy import FilePolicy
+from .file_policy import ContextChanged, FilePolicy
 from .project_loader import read_source
 from .prompt_catalog import PromptCatalog
 from .providers.registry import create_provider
@@ -502,7 +502,9 @@ class WorkflowRunner:
                 # Флаг отправки ставится только после контекстной регистрации
                 # и непосредственно перед обращением к провайдеру.
                 attempt.status = "NOT_SENT"
-                step.status, code = "FAILED", "preflight_error"
+                step.status = "FAILED"
+                # Клиент может обнаружить отзыв доступа ещё до _send_guard.
+                code = "inputs_changed" if isinstance(error, ContextChanged) else "preflight_error"
             elif isinstance(error, RateLimitExceeded) or (
                 isinstance(error, APIStatusError) and error.status_code in {400, 401, 403, 404, 429}
             ):

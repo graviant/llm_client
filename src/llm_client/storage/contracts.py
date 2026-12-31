@@ -78,7 +78,7 @@ class ContextRepository(Protocol):
 
     def list_fragments(self, request_id: UUID) -> list[ContextFragment]: ...
 
-    def verified_fragments(self, request_id: UUID) -> list[ContextFragment] | None:
+    def verified_fragments(self, request_id: UUID, *, revision: int) -> list[ContextFragment] | None:
         """None означает, что полнота исторического набора не подтверждена."""
         ...
 

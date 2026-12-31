@@ -379,9 +379,19 @@ class SQLContextRepository(_Repository):
             plan_metadata=sa.func.json_set(m.LLMRequest.plan_metadata, "$.fragment_digest",
                                            _fragment_digest(fragments))))
 
-    def verified_fragments(self, request_id: UUID) -> list[e.ContextFragment] | None:
-        digest = self.db.scalar(sa.select(m.LLMRequest.plan_metadata["fragment_digest"].as_string())
-                                .where(m.LLMRequest.id == request_id, m.LLMRequest.status == Status.COMPLETED.value))
+    def verified_fragments(self, request_id: UUID, *, revision: int) -> list[e.ContextFragment] | None:
+        # Ревизия до записи ответа соответствует числу предшествующих пар.
+        # Перестановка ссылок между парами сохраняет внешние ключи и отпечатки.
+        request = m.LLMRequest
+        metadata = self.db.scalar(sa.select(request.plan_metadata).where(
+            request.id == request_id, request.status == Status.COMPLETED.value))
+        # CAST в SQLite превращает нечисловой текст в ноль. Проверяем тип JSON
+        # до сравнения, в том числе для первой пары с ревизией 0.
+        if not isinstance(metadata, dict) or type(metadata.get("revision")) is not int:
+            return None
+        if metadata["revision"] != revision:
+            return None
+        digest = metadata.get("fragment_digest")
         fragments = self.list_fragments(request_id)
         return fragments if digest == _fragment_digest(fragments) else None
 
