@@ -86,4 +86,4 @@
 
 SHA-256 набора, включая формулировки и эталоны: `34c25e0786ca6c6d40d842264f7d33c63c81e824887759050b0c0ad772488a0c`.
 
-См. [тесты Perplexity](../tests/test_perplexity_embeddings_080.py) и [тесты остальных адаптеров](../tests/test_embedding_providers_080.py). Порядок активации приведён в [инструкции](SEMANTIC_080.md).
+См. [тесты Perplexity](../tests/test_perplexity_embeddings_080.py) и [тесты остальных адаптеров](../tests/test_embedding_providers_080.py). Порядок активации приведён в [инструкции](INTERFACES.md#семантический-поиск).

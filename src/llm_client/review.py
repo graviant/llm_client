@@ -1,15 +1,17 @@
 """Независимая модельная проверка кандидата; код никогда не исполняется."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
+import math
 import re
 from uuid import UUID, uuid4
 
 from .catalog import InputError
-from .file_policy import FilePolicy
-from .workflow import WorkflowLimits, WorkflowRunner
+from .workflow import StepPreview, WorkflowLimits, WorkflowRunner
+from .workflow_reporting import ReportFields, StepOutcome, report_fields
+from .workflow_routing import require_allowed
 from .workflow_spec import WorkflowSpec
 
 
@@ -67,7 +69,7 @@ class ToolCheck:
 
 
 @dataclass(frozen=True)
-class ReviewResult:
+class ReviewResult(ReportFields):
     candidate: str = field(repr=False)
     model_status: str
     tool_status: str
@@ -79,6 +81,7 @@ class ReviewResult:
     total_tokens: int | None
     cost_usd_nano: int | None
     error_code: str | None
+    steps: tuple[StepOutcome, ...] = ()
 
     @property
     def verified(self):
@@ -95,16 +98,26 @@ _REVIEW_TASK = (
 _FIX_TASK = "Исправь кандидат по замечаниям, верни только полный новый вариант решения, без утверждений о выполнении тестов."
 
 
+def _spec(*actions):
+    steps = {"check": {"name": "check", "prompt": "reviewer", "task": _REVIEW_TASK},
+             "fix": {"name": "fix", "prompt": "analyst", "task": _FIX_TASK}}
+    return WorkflowSpec.from_mapping({"name": f"review-{actions[0]}",
+                                      "steps": [steps[action] for action in actions]})
+
+
+def _content(task, criteria, candidate):
+    return {"task": task, "criteria": list(criteria), "candidate": candidate,
+            "candidate_sha256": _digest(candidate)}
+
+
 class ReviewRunner:
-    """Каждый этап — новый изолированный диалог, один и тот же профиль модели."""
+    """Каждый этап — новый изолированный диалог с заранее выбранным получателем."""
 
     def __init__(self, workflow: WorkflowRunner):
         self.workflow = workflow
 
-    def run(self, project_id, task: str, criteria, candidate: str, *, files=(),
-            model=None, context="default", preset=None, max_corrections=1,
-            limits=WorkflowLimits(), tool_check: ToolCheck | None = None) -> ReviewResult:
-        started = self.workflow.clock()
+    def _prepare(self, project_id, task, criteria, candidate, files, model, context, preset,
+                 max_corrections, limits, tool_check, role_profiles, step_profiles, allow_external_profiles, cli_inputs):
         if (not isinstance(task, str) or not task.strip()
                 or not isinstance(candidate, str) or not candidate.strip()
                 or not isinstance(criteria, (list, tuple)) or not criteria
@@ -114,67 +127,107 @@ class ReviewRunner:
             raise InputError("Число исправлений должно быть от 0 до 20.")
         if not isinstance(limits, WorkflowLimits) or (tool_check is not None and not isinstance(tool_check, ToolCheck)):
             raise InputError("Некорректные лимиты или инструментальная проверка.")
+        spec = _spec("check", "fix") if max_corrections else _spec("check")
+        pid, definition, previews = self.workflow._prepare(
+            spec, project_id, json.dumps(_content(task, criteria, candidate), ensure_ascii=False),
+            files, model, context, preset, limits, role_profiles=role_profiles,
+            step_profiles=step_profiles, allow_external_profiles=allow_external_profiles, cli_inputs=cli_inputs)
+        check = replace(previews[0], data_types=(*previews[0].data_types, "criteria", "candidate"))
+        sequence = [check]
+        if max_corrections:
+            fix = replace(previews[1], pending_inputs=("check",), conditional=True,
+                          data_types=(*previews[1].data_types, "criteria", "candidate", "violations", "recommendations"))
+            recheck = replace(check, pending_inputs=("fix",), conditional=True)
+            sequence.extend((fix, recheck) * max_corrections)
+        return pid, definition, tuple(sequence)
+
+    def preview(self, project_id, task: str, criteria, candidate: str, *, files=(),
+                model=None, context="default", preset=None, max_corrections=1,
+                limits=WorkflowLimits(), tool_check: ToolCheck | None = None,
+                role_profiles=None, step_profiles=None, allow_external_profiles=(), _cli_inputs=()) -> tuple[StepPreview, ...]:
+        return self._prepare(project_id, task, criteria, candidate, files, model, context, preset,
+                             max_corrections, limits, tool_check, role_profiles, step_profiles,
+                             allow_external_profiles, _cli_inputs)[2]
+
+    def run(self, project_id, task: str, criteria, candidate: str, *, files=(),
+            model=None, context="default", preset=None, max_corrections=1,
+            limits=WorkflowLimits(), tool_check: ToolCheck | None = None,
+            role_profiles=None, step_profiles=None, allow_external_profiles=(), on_preview=None,
+            _cli_inputs=()) -> ReviewResult:
+        started = self.workflow.clock()
         files = tuple(files)
-        runs = []
-        calls = 0
-        tokens: int | None = 0
-        cost: int | None = 0
+        pid, prepared, previews = self._prepare(
+            project_id, task, criteria, candidate, files, model, context, preset, max_corrections,
+            limits, tool_check, role_profiles, step_profiles, allow_external_profiles, _cli_inputs)
+        criteria = tuple(criteria)
+        if on_preview is not None:
+            on_preview(previews)
+        routes = prepared["routes"]
+        require_allowed(routes)
+        runs, steps = [], []
+        totals = report_fields(steps, None)
         corrections = 0
-        expected = None
-        role_hashes = {}
         last: ReviewVerdict | None = None
         model_status, error = "UNVERIFIED", None
 
         def remaining():
             # Все дочерние запуски используют общее время начала и общий лимит времени.
             # Перед каждой отправкой пересчитываем остаток времени с учётом подготовки.
-            return WorkflowLimits(None if limits.max_requests is None else max(0, limits.max_requests - calls),
-                None if limits.max_tokens is None else max(0, limits.max_tokens - (tokens or 0)),
-                limits.max_seconds, None if limits.max_cost_usd_nano is None else max(0, limits.max_cost_usd_nano - (cost or 0)))
+            def left(limit, name):
+                return None if limit is None else max(0, limit - totals[name])
+            return WorkflowLimits(left(limits.max_requests, "sent_requests"),
+                                  left(limits.max_tokens, "total_tokens"), limits.max_seconds,
+                                  left(limits.max_cost_usd_nano, "cost_usd_nano"))
 
-        def call(role, action, step_task, content):
-            nonlocal calls, tokens, cost, expected
-            if (limits.max_tokens is not None and tokens is None
-                    or limits.max_cost_usd_nano is not None and cost is None):
+        def call(action, content):
+            nonlocal totals
+            if (limits.max_tokens is not None and totals["total_tokens"] is None
+                    or limits.max_cost_usd_nano is not None and totals["cost_usd_nano"] is None):
                 return None, "missing_usage"
-            spec = WorkflowSpec.from_mapping({"name": f"review-{action}", "steps": [
-                {"name": action, "prompt": role, "task": step_task}]})
+            spec = _spec(action)
+            role = spec.steps[0].prompt
+            route = routes[action]
+            prompt_hash = prepared["prompt_hashes"][role]
+            rid = uuid4()
             try:
-                pid, definition, _ = self.workflow._prepare(
-                    spec, project_id, json.dumps(content, ensure_ascii=False), files,
-                    model if expected is None else expected[0], context, preset, remaining())
+                # После публикации плана могли отозвать и условного получателя.
+                with self.workflow.factory() as db:
+                    self.workflow._validate_prepared(prepared, self.workflow._project(db, pid))
+                if not runs:
+                    # Первый запрос уже подготовлен. Не записываем условное исправление
+                    # как безусловное продолжение дочерней цепочки.
+                    definition = dict(prepared, spec=spec.as_mapping(), routes={action: route},
+                                      prompt_hashes={role: prompt_hash})
+                else:
+                    _, definition, _ = self.workflow._prepare(
+                        spec, pid, json.dumps(content, ensure_ascii=False), files,
+                        route["profile"], context, preset, remaining(), routes={action: route},
+                        cli_inputs=prepared.get("cli_inputs", ()),
+                        allow_external_profiles=prepared["requested_routes"]["allow_external_profiles"])
+                    definition["requested_routes"] = prepared["requested_routes"]
+                if definition["files"] != prepared["files"] or definition["routes"][action] != route:
+                    return None, "inputs_changed"
+                if definition["prompt_hashes"][role] != prompt_hash:
+                    return None, "prompt_changed"
+                result = self.workflow._start_prepared(rid, pid, definition, started_clock=started)
             except (ValueError, OSError):
                 return None, "preflight_error"
-            identity = (definition["profile"], definition["model_name"], definition["endpoint"],
-                        definition["context"], definition["preset"], definition["files"])
-            if expected is None:
-                expected = identity
-            elif expected != identity:
-                return None, "inputs_changed"
-            prompt_hash = definition["prompt_hashes"][role]
-            if role_hashes.setdefault(role, prompt_hash) != prompt_hash:
-                return None, "prompt_changed"
-            rid = uuid4()
-            result = self.workflow._start_prepared(rid, pid, definition, started_clock=started)
             runs.append(rid)
-            calls += result.sent_requests
-            tokens = (None if tokens is None or result.total_tokens is None else tokens + result.total_tokens)
-            cost = (None if cost is None or result.cost_usd_nano is None else cost + result.cost_usd_nano)
+            steps.extend(result.steps)
+            totals = report_fields(steps, None)
             if result.status != "COMPLETED" or not result.steps[0].answer:
                 return None, result.error_code or result.status.lower()
             return result.steps[0].answer, None
 
         while True:
-            candidate_hash = _digest(candidate)
-            content = {"task": task, "criteria": list(criteria), "candidate": candidate,
-                       "candidate_sha256": candidate_hash}
+            content = _content(task, criteria, candidate)
             # В проверку не передаются старые вердикты или история исправлений.
-            answer, error = call("reviewer", "check", _REVIEW_TASK, content)
+            answer, error = call("check", content)
             if error is not None:
                 last, model_status = None, "UNVERIFIED"
                 break
             try:
-                last = parse_verdict(answer, candidate_hash)
+                last = parse_verdict(answer, content["candidate_sha256"])
             except ValueError:
                 last, model_status, error = None, "UNVERIFIED", "invalid_verdict"
                 break
@@ -187,7 +240,7 @@ class ReviewRunner:
                 break
             correction_content = {**content, "violations": list(last.violations),
                                   "recommendations": list(last.recommendations)}
-            fixed, error = call("analyst", "fix", _FIX_TASK, correction_content)
+            fixed, error = call("fix", correction_content)
             if error is not None:
                 # Валидный отказ относится к неизменившемуся кандидату.
                 break
@@ -200,6 +253,8 @@ class ReviewRunner:
         tools = "NOT_RUN"
         if tool_check is not None and tool_check.candidate_sha256 == _digest(candidate):
             tools = tool_check.status
+        elapsed = self.workflow.clock() - started
+        totals["elapsed_ms"] = round(elapsed * 1000) if math.isfinite(elapsed) and elapsed >= 0 else None
         return ReviewResult(candidate, model_status, tools, corrections,
                             last.candidate_sha256 if last else None, last, tuple(runs),
-                            calls, tokens, cost, error)
+                            error_code=error, steps=tuple(steps), **totals)

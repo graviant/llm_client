@@ -8,6 +8,7 @@ from uuid import UUID
 import typer
 
 from llm_client import LLMClient, format_report
+from llm_client.file_policy import FileBlocked
 from llm_client.run_cli import main as run_task
 from llm_client.storage.database import DEFAULT_DATABASE
 
@@ -33,40 +34,109 @@ def run(ctx: typer.Context):
         raise typer.BadParameter(str(exc)) from None
 
 
-def _show_workflow(result):
-    typer.echo(f"{result.id} {result.status} calls={result.sent_requests} tokens={result.total_tokens} cost_nano={result.cost_usd_nano}")
+def _assignments(entries, option):
+    """Дубликаты нельзя терять при преобразовании повторяемых опций в словарь."""
+    assignments = {}
+    for item in entries:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip() or not value.strip() or "=" in value or (
+                key != key.strip() or value != value.strip()):
+            raise ValueError(f"{option}: требуется ИМЯ=ПРОФИЛЬ без лишних пробелов.")
+        if key in assignments:
+            raise ValueError(f"{option}: повтор назначения в одном источнике.")
+        assignments[key] = value
+    return assignments or None
+
+
+def _routes(roles, steps, allowed):
+    if len(set(allowed)) != len(allowed) or any(not x.strip() or x.strip() != x for x in allowed):
+        raise ValueError("--allow-external-profile: укажите непустые имена без повторов.")
+    return dict(role_profiles=_assignments(roles, "--role-profile"),
+                step_profiles=_assignments(steps, "--step-profile"),
+                allow_external_profiles=tuple(allowed))
+
+
+def _value(number):
+    return "неизвестно" if number is None else str(number)
+
+
+def _show_preview(plans):
+    """Только метаданные закреплённого маршрута, без сообщений и ключей."""
+    for plan in plans:
+        mode = "external" if plan.external else "local"
+        typer.echo(f"{plan.name} prompt={plan.prompt} profile={plan.profile} source={plan.source} "
+                   f"overridden={plan.overridden} provider={plan.provider} model={plan.model} "
+                   f"endpoint={plan.endpoint} mode={mode} blocked={plan.blocked} conditional={plan.conditional}")
+        typer.echo(f"  inputs={','.join(plan.pending_inputs) or '-'} (будущие результаты) "
+                   f"files={','.join(plan.files) or '-'} data={','.join(plan.data_types) or '-'}")
+        typer.echo(f"  tokenizer={plan.tokenizer} safety={plan.tokenizer_safety} window={plan.context_window} "
+                   f"usable={plan.usable_context} reserve={plan.max_output} "
+                   f"known_tokens={plan.estimated_known_tokens} upper_tokens={plan.upper_tokens} "
+                   f"upper_cost_nano={_value(plan.upper_cost_usd_nano)}")
+
+
+def _metrics(row):
+    return (f"calls={row.sent_requests} tokens={_value(row.total_tokens)} "
+            f"cost_nano={_value(row.cost_usd_nano)} input={_value(row.prompt_tokens)} "
+            f"output={_value(row.completion_tokens)} elapsed_ms={_value(row.elapsed_ms)}")
+
+
+def _show_details(result):
     if result.error_code:
         typer.echo(result.error_code)
     for step in result.steps:
-        typer.echo(f"  {step.name} {step.status} {step.request_id or '-'}")
+        typer.echo(f"  {step.name} {step.status} {step.request_id or '-'} prompt={step.prompt} "
+                   f"profile={step.profile} provider={step.provider} model={step.model} {_metrics(step)}")
+    for attempt in result.attempts:
+        typer.echo(f"  attempt={attempt.step}:{attempt.number} id={attempt.request_id} "
+                   f"profile={attempt.profile} provider={attempt.provider} model={attempt.model} "
+                   f"sent={attempt.sent} status={attempt.status} elapsed_ms={_value(attempt.elapsed_ms)} "
+                   f"input={_value(attempt.prompt_tokens)} output={_value(attempt.completion_tokens)} "
+                   f"tokens={_value(attempt.total_tokens)} cost_nano={_value(attempt.cost_usd_nano)} "
+                   f"finish={attempt.finish_reason or '-'} error={attempt.error_code or '-'}")
+    for row in result.models:
+        typer.echo(f"  profile={row.profile} provider={row.provider} model={row.model} {_metrics(row)}")
+    if result.cost_usd_nano is None:
+        typer.echo(f"  known_cost_nano={result.known_cost_usd_nano} (только известная часть)")
+
+
+def _show_workflow(result, *, require_completed=False):
+    typer.echo(f"{result.id} {result.status} {_metrics(result)}")
+    _show_details(result)
+    if require_completed and result.status != "COMPLETED":
+        raise typer.Exit(code=1)
 
 
 @workflow.command("run")
 def workflow_run(name: str, project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
                  task_file: Optional[Path] = typer.Option(None, "--task"),
                  files: list[Path] = typer.Option([], "--file"), model: Optional[str] = None,
+                 role_profile: list[str] = typer.Option([], "--role-profile", help="РОЛЬ=ПРОФИЛЬ, можно повторять."),
+                 step_profile: list[str] = typer.Option([], "--step-profile", help="ШАГ=ПРОФИЛЬ, важнее роли."),
+                 allow_external_profile: list[str] = typer.Option([], "--allow-external-profile",
+                     help="Разрешить передачу указанному внешнему профилю для этого запуска."),
                  context: str = "default", preset: Optional[str] = None,
                  run_id: Optional[UUID] = None, dry_run: bool = typer.Option(False, "--dry-run"),
                  max_requests: int = 128, max_tokens: Optional[int] = None, max_seconds: int = 3600,
                  max_cost_usd_nano: Optional[int] = None):
     """Выбрать YAML-сценарий по имени и выполнить либо просмотреть."""
-    from llm_client.workflow import WorkflowRunner, WorkflowLimits
+    from llm_client.workflow import WorkflowRunner, WorkflowLimits, _read_cli_input
     from llm_client.workflow_spec import WorkflowSpec
-    from llm_client.file_policy import FilePolicy
     try:
         with WorkflowRunner(database) as runner:
             spec = WorkflowSpec.load(runner.base_dir, name)
-            task = FilePolicy().require(task_file if task_file is not None else runner.base_dir / "task.md").read_text("utf-8-sig")
-            kwargs = dict(files=files, model=model, context=context, preset=preset,
+            task, source = _read_cli_input(task_file if task_file is not None else runner.base_dir / "task.md")
+            kwargs = dict(files=files, model=model, context=context, preset=preset, _cli_inputs=(source,),
+                          **_routes(role_profile, step_profile, allow_external_profile),
                           limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
             if dry_run:
-                for plan in runner.preview(spec, project_id, task, **kwargs):
-                    typer.echo(f"{plan.name} prompt={plan.prompt} inputs={','.join(plan.pending_inputs) or '-'} "
-                               f"known_tokens={plan.estimated_known_tokens} upper_tokens={plan.upper_tokens} "
-                               f"upper_cost_nano={plan.upper_cost_usd_nano}")
+                _show_preview(runner.preview(spec, project_id, task, **kwargs))
             else:
-                _show_workflow(runner.start(spec, project_id, task, run_id=run_id, **kwargs))
-    except (ValueError, OSError) as exc:
+                result = runner.start(spec, project_id, task, run_id=run_id, on_preview=_show_preview, **kwargs)
+                _show_workflow(result, require_completed=True)
+    except (OSError, UnicodeError, FileBlocked):
+        raise typer.BadParameter("Сценарий или материалы недоступны. Проверьте права и кодировку.") from None
+    except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
 
 
@@ -102,7 +172,8 @@ def workflow_resume(run_id: UUID, database: Path = DEFAULT_DATABASE,
     from llm_client.workflow import WorkflowRunner
     try:
         with WorkflowRunner(database) as runner:
-            _show_workflow(runner.resume(run_id, recover_stopped=recover_stopped, retry_unknown=retry_unknown))
+            result = runner.resume(run_id, recover_stopped=recover_stopped, retry_unknown=retry_unknown)
+            _show_workflow(result, require_completed=True)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
 
@@ -112,30 +183,54 @@ def independent_review(project_id: UUID = typer.Option(...), candidate: Path = t
                        task_file: Path = typer.Option(..., "--task"), criteria: list[str] = typer.Option(..., "--criterion"),
                        database: Path = DEFAULT_DATABASE, files: list[Path] = typer.Option([], "--file"),
                        model: Optional[str] = None, context: str = "default", preset: Optional[str] = None,
+                       role_profile: list[str] = typer.Option([], "--role-profile", help="РОЛЬ=ПРОФИЛЬ, можно повторять."),
+                       step_profile: list[str] = typer.Option([], "--step-profile", help="check=ПРОФИЛЬ или fix=ПРОФИЛЬ."),
+                       allow_external_profile: list[str] = typer.Option([], "--allow-external-profile",
+                           help="Разрешить передачу указанному внешнему профилю для этого запуска."),
+                       dry_run: bool = typer.Option(False, "--dry-run", help="Показать условный маршрут без отправки."),
                        max_corrections: int = 1, max_requests: int = 128, max_tokens: Optional[int] = None,
                        max_seconds: int = 3600, max_cost_usd_nano: Optional[int] = None,
                        show_candidate: bool = typer.Option(False, "--show-candidate")):
-    """Независимое модельное ревью с ограниченным исправлением, без исполнения кода."""
-    from llm_client.workflow import WorkflowRunner, WorkflowLimits
+    """Ревью без исполнения кода. Выход: 0 одобрение/просмотр, 1 сбой, 2 ввод, 3 отклонение."""
+    from llm_client.workflow import WorkflowRunner, WorkflowLimits, _read_cli_input, _check_cli_inputs
     from llm_client.review import ReviewRunner
     from llm_client.file_policy import FilePolicy
     try:
-        policy = FilePolicy()
-        task = policy.require(task_file).read_text("utf-8-sig")
-        text = policy.require(candidate).read_text("utf-8-sig")
+        task, task_source = _read_cli_input(task_file)
+        text, candidate_source = _read_cli_input(candidate)
+        sources = (task_source, candidate_source)
         with WorkflowRunner(database) as runner:
-            result = ReviewRunner(runner).run(project_id, task, criteria, text, files=files,
-                model=model, context=context, preset=preset, max_corrections=max_corrections,
-                limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
+            review = ReviewRunner(runner)
+            kwargs = dict(files=files, model=model, context=context, preset=preset, _cli_inputs=sources,
+                          max_corrections=max_corrections,
+                          **_routes(role_profile, step_profile, allow_external_profile),
+                          limits=WorkflowLimits(max_requests, max_tokens, max_seconds, max_cost_usd_nano))
+            if dry_run:
+                _show_preview(review.preview(project_id, task, criteria, text, **kwargs))
+                return
+            result = review.run(project_id, task, criteria, text, on_preview=_show_preview, **kwargs)
+        # Не публикуем вердикт или текст как актуальный после отзыва или правки.
+        try:
+            _check_cli_inputs(sources, FilePolicy())
+        except (ValueError, OSError):
+            typer.echo("inputs_changed: задача или кандидат недоступны либо изменились.", err=True)
+            raise typer.Exit(code=1) from None
         typer.echo(f"model={result.model_status} tools={result.tool_status} verified={result.verified} "
-                   f"corrections={result.corrections} calls={result.sent_requests}")
-        if result.error_code:
-            typer.echo(result.error_code)
+                   f"corrections={result.corrections} {_metrics(result)}")
+        _show_details(result)
         for rid in result.workflow_ids:
             typer.echo(str(rid))
         if show_candidate:
             typer.echo(result.candidate)
-    except (ValueError, OSError) as exc:
+        # При сбое исправления прежний вердикт остаётся REJECTED, но
+        # сама процедура не завершилась штатно. Это не код отклонения.
+        if result.model_status == "REJECTED" and result.error_code in {"correction_limit", "unchanged_candidate"}:
+            raise typer.Exit(code=3)
+        if result.model_status != "APPROVED" or result.error_code is not None:
+            raise typer.Exit(code=1)
+    except (OSError, UnicodeError, FileBlocked):
+        raise typer.BadParameter("Материалы проверки недоступны. Проверьте права и кодировку.") from None
+    except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
 
 

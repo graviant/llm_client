@@ -30,7 +30,7 @@ from .prompt_catalog import PromptCatalog
 from .project_loader import common_root, file_label, scan_project
 from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
-from .providers.retry import describe, guard_dispatch, observe_rate_limits
+from .providers.retry import describe, guard_dispatch, observe_rate_limits, limit_dispatch_timeout
 from .reports import StatsFilter, StatsReport
 from .settings.profiles import ROOT, ModelProfile, load_profile, config_dir, IndexKeyPolicy
 from .storage import UnitOfWork, UnitOfWorkFactory
@@ -80,6 +80,7 @@ class TaskRequest:
     embedding_profile: str | None = None
     search_mode: str = "hybrid"
     search_rerank: bool = False
+    workflow_step: bool = False
 
 
 @dataclass
@@ -114,6 +115,7 @@ class ContextPlan:
     summary_pairs: int = 0
     summary_sha256: str | None = None
     summary_level: str | None = None
+    profile_fingerprint: str = field(default="", repr=False)
 
     @property
     def material_file_count(self) -> int:
@@ -431,7 +433,7 @@ class LLMClient:
         keys = profile.api_key_env
         if request.semantic is not None and request.semantic.profile.api_key_env:
             keys = tuple(name for name in (keys, request.semantic.profile.api_key_env) if name)
-        if getattr(profile, "_has_embedding_profiles", False) or vector_search:
+        if request.workflow_step or getattr(profile, "_has_embedding_profiles", False) or vector_search:
             key_guard = IndexKeyPolicy(self.base_dir, keys)
             keys, key_stamp = key_guard.snapshot()
         policy = FilePolicy(keys)
@@ -492,9 +494,16 @@ class LLMClient:
             else:
                 # Текст пользователя не доказывает покрытие ни одной пары.
                 summary = HistorySummary(request.history_summary)
+        if request.workflow_step:
+            from .context_manager import require_local_tokenizer
+            from .workflow_routing import profile_fingerprint
+            require_local_tokenizer(profile.tokenizer)
+            fingerprint = profile_fingerprint(profile)
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
                                       old_files, request_id, snapshots, prompt_name, request.include_history,
                                       search_request, summary)
+        if request.workflow_step:
+            plan.profile_fingerprint = fingerprint
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
             if not (request.new_session and request.dry_run):
@@ -655,17 +664,31 @@ class LLMClient:
                     publish_search(verified)
             guarded()
             actual_profile = profile
-            if send_guard is not None:
+            # В одиночном вызове пользовательский callback может изменить
+            # источники. Сохраняем прежний порядок: callback, фабрика, сверка.
+            if send_guard is not None and not request.workflow_step:
                 remaining = send_guard()
                 if remaining is not None:
                     actual_profile = replace(profile, timeout=min(profile.timeout, max(1, int(remaining))))
             with observe_rate_limits(on_limit):
                 provider = self._provider_factory(actual_profile)
                 guarded()
+                messages = [dict(message) for message in wire]
                 with guard_dispatch(guarded):
-                    result = provider.chat([dict(message) for message in wire])
-                result.usage = result.usage.for_endpoint(actual_profile.provider, actual_profile.model,
-                                                         actual_profile.base_url)
+                    if request.workflow_step and send_guard is not None:
+                        if getattr(type(provider), "dispatch_at_transport", False) is True:
+                            # Адаптер проверит срок, отмену и маршрут после
+                            # сборки запроса, непосредственно перед транспортом.
+                            with limit_dispatch_timeout(send_guard):
+                                result = provider.chat(messages)
+                        else:
+                            # Для подставного или стороннего провайдера без
+                            # транспортного хука границей остаётся вход в chat.
+                            send_guard()
+                            result = provider.chat(messages)
+                    else:
+                        result = provider.chat(messages)
+                result.usage = result.usage.for_endpoint(profile.provider, profile.model, profile.base_url)
                 result.usage = usage_for_tariff(result.usage, data.metadata.tariff)
                 return result
 

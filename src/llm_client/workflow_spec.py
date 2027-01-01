@@ -1,7 +1,7 @@
 """Декларативные цепочки: только данные, без исполняемого YAML."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
 
@@ -12,6 +12,18 @@ from .file_policy import FilePolicy
 from .prompt_catalog import _RESERVED_NAME
 
 _NAME = re.compile(r"[\w-]{1,80}")
+_PROFILE = re.compile(r"[\w-][\w.-]{0,127}")
+
+
+def profile_name(value):
+    """Сценарий может ссылаться только на псевдоним, не на адрес или путь."""
+    if type(value) is not str or not _PROFILE.fullmatch(value):
+        raise InputError("Требуется имя профиля генерации.")
+    try:
+        FilePolicy().check_text(value, "имя профиля")
+    except ValueError:
+        raise InputError("Недопустимое имя профиля генерации.") from None
+    return value
 
 
 def _name(value):
@@ -36,17 +48,19 @@ class WorkflowStepSpec:
     task: str
     depends_on: tuple[str, ...] = ()
     inputs: tuple[str, ...] = ()
+    profile: str | None = None
 
 
 @dataclass(frozen=True)
 class WorkflowSpec:
     name: str
     steps: tuple[WorkflowStepSpec, ...]
+    role_profiles: dict[str, str] = field(default_factory=dict, hash=False)
 
     @classmethod
     def from_mapping(cls, value):
         try:
-            if not isinstance(value, dict) or set(value) != {"name", "steps"}:
+            if not isinstance(value, dict) or set(value) - {"role_profiles"} != {"name", "steps"}:
                 raise InputError("Сценарий требует name и steps.")
             name = _name(value["name"])
             rows = value["steps"]
@@ -55,7 +69,7 @@ class WorkflowSpec:
             steps = []
             for item in rows:
                 if not isinstance(item, dict) or not {"name", "prompt", "task"} <= item.keys() or (
-                    item.keys() - {"name", "prompt", "task", "depends_on", "inputs"}
+                    item.keys() - {"name", "prompt", "task", "depends_on", "inputs", "profile"}
                 ):
                     raise InputError("Некорректные поля шага.")
                 step_name, prompt = _name(item["name"]), _name(item["prompt"])
@@ -70,7 +84,12 @@ class WorkflowSpec:
                 deps, inputs = tuple(map(_name, deps)), tuple(map(_name, inputs))
                 if len(set(deps)) != len(deps) or len(set(inputs)) != len(inputs) or set(inputs) - set(deps):
                     raise InputError("Входы должны быть неповторяющимися зависимостями.")
-                steps.append(WorkflowStepSpec(step_name, prompt, task.strip(), deps, inputs))
+                profile = profile_name(item["profile"]) if "profile" in item else None
+                steps.append(WorkflowStepSpec(step_name, prompt, task.strip(), deps, inputs, profile))
+            roles = value.get("role_profiles", {})
+            if not isinstance(roles, dict) or roles.keys() - {s.prompt for s in steps}:
+                raise InputError("role_profiles требует словарь известных ролей.")
+            roles = {_name(key): profile_name(profile) for key, profile in roles.items()}
         except (TypeError, KeyError) as exc:
             raise InputError("Некорректная структура сценария.") from exc
         if len({s.name for s in steps}) != len(steps):
@@ -87,7 +106,7 @@ class WorkflowSpec:
                 raise InputError("Цикл зависимостей.")
             ordered.append(ready)
             completed.add(ready.name)
-        return cls(name, tuple(ordered))
+        return cls(name, tuple(ordered), roles)
 
     @classmethod
     def from_yaml(cls, text: str):
@@ -97,7 +116,10 @@ class WorkflowSpec:
             if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(text)):
                 raise InputError("YAML-ссылки не разрешены.")
             data = yaml.load(text, Loader=_Loader)
-        except (yaml.YAMLError, RecursionError, TypeError):
+        except InputError:
+            raise
+        except (yaml.YAMLError, RecursionError, TypeError, ValueError, KeyError, IndexError,
+                AttributeError, OverflowError):
             raise InputError("Некорректный YAML сценария.") from None
         return cls.from_mapping(data)
 
@@ -117,4 +139,11 @@ class WorkflowSpec:
         return cls.from_yaml(text)
 
     def as_mapping(self):
-        return asdict(self)
+        # Сравнение при повторном UUID требует точной структуры старых записей.
+        result = asdict(self)
+        if result["role_profiles"] == {}:
+            del result["role_profiles"]
+        for row in result["steps"]:
+            if row["profile"] is None:
+                del row["profile"]
+        return result

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -80,6 +81,16 @@ class RequestData:
         return 2 * self.metadata.history_pairs_included
 
 
+def _with_profile_tokenizer(prepare):
+    @wraps(prepare)
+    def scoped(*, profile, **kwargs):
+        from .context_manager import use_tokenizer
+        with use_tokenizer(profile.tokenizer):
+            return prepare(profile=profile, **kwargs)
+    return scoped
+
+
+@_with_profile_tokenizer
 def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                     history: SessionState | list[dict], files: list[Path] | None,
                     root: Path | None, policy: FilePolicy, request_id: UUID | None = None,
@@ -223,7 +234,8 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
     metadata = PlanMetadata(
         history_summary=summary_info,
         builder_version=BUILDER_VERSION, instruction_sha256=sha256(instruction.encode()).hexdigest(),
-        message_ids=ids, prompt_budget=budget, tokenizer=TOKENIZER, tokenizer_safety=profile.tokenizer_safety,
+        message_ids=ids, prompt_budget=budget, tokenizer=profile.tokenizer or TOKENIZER,
+        tokenizer_safety=profile.tokenizer_safety,
         context=profile.context, preset=profile.preset, tariff=tariff,
         usable_context=profile.usable_context, max_output=params["max_tokens"],
         history_pairs_included=len(prepared.history) // 2, history_pairs_skipped=skipped // 2,

@@ -87,6 +87,7 @@ class ModelProfile:
     supported_parameters: tuple[str, ...] | None = None
 
     tariff_tier: str | None = None
+    tokenizer: str | None = None
 
     # Сведения о файле, а не параметр генерации: не добавляем ключ в
     # конструктор, YAML-поля, asdict, сравнение или представление профиля.
@@ -105,6 +106,8 @@ class ModelProfile:
         return key
 
     def validate(self) -> None:
+        if self.tokenizer not in (None, "cl100k_base", "utf8_bytes"):
+            raise ValueError("Неизвестный локальный токенизатор профиля.")
         for key in ("context_window", "usable_context", "max_output", "timeout"):
             value = getattr(self, key)
             if type(value) is not int or value <= 0:
@@ -300,6 +303,12 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
                  preset: str | None = None) -> ModelProfile:
     load_dotenv(env_file or ROOT / ".env", override=False)
     data = _read(path)
+    return profile_from_data(data, name, context=context, preset=preset)
+
+
+def profile_from_data(data: dict, name: str | None, *, context: str = "default",
+                      preset: str | None = None) -> ModelProfile:
+    """Собрать профиль из одного уже проверенного снимка конфигурации."""
     profiles, presets = data.get("profiles", {}), data.get("presets", {})
     if name is None or (type(name) is str and not name):
         name = data.get("default")

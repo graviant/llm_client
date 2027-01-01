@@ -18,6 +18,9 @@ STANDARD = {"model", "messages", "max_tokens", "temperature", "top_p", "stop",
 
 
 class OpenAICompatProvider:
+    # dispatch_timeout вызывается ровно один раз перед каждой передачей SDK.
+    dispatch_at_transport = True
+
     def __init__(self, profile: ModelProfile):
         self.profile = profile
         self.client = OpenAI(
@@ -35,9 +38,9 @@ class OpenAICompatProvider:
         params.update(model=self.profile.model, messages=messages)
         t0 = time.perf_counter()
         def send():
+            create = self.client.chat.completions.create
             timeout = dispatch_timeout(self.profile.timeout)
-            return self.client.chat.completions.create(
-                **params, **({"timeout": timeout} if timeout is not None else {}))
+            return create(**params, **({"timeout": timeout} if timeout is not None else {}))
         resp = with_retry(send)
         result = self._collect(resp, on_token) if stream else self._single(resp)
         result.usage = result.usage.for_endpoint(self.profile.provider, self.profile.model, self.profile.base_url)

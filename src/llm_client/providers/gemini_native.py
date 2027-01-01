@@ -59,6 +59,9 @@ def _send_http(request, timeout):
 
 
 class GeminiProvider:
+    # Проверка и регистрация отправки только после подготовки HTTP-запроса.
+    dispatch_at_transport = True
+
     def __init__(self, profile: ModelProfile, *, transport: Callable | None = None):
         profile.validate()
         self.profile = profile

@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from .file_policy import ContextChanged, FilePolicy
 from .preparation import RequestData, request_stats
-from .providers.base import ChatResult, RateLimitEvent
+from .providers.base import ChatResult, RateLimitEvent, Usage
 from .providers.retry import RateLimitExceeded
 from .storage import UnitOfWorkFactory
 from .storage.entities import Message, Project, RequestState, RequestStatus as Status, SearchPlan, SessionState
@@ -22,6 +22,27 @@ class StoredSession:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _with_blocked_metrics(state: RequestState, response: ChatResult) -> RequestState:
+    """Для учёта отказа не переносим текст, finish_reason или сырые поля SDK."""
+    usage = response.usage
+    counts = {}
+    invalid = bool(usage.invalid_fields or usage.raw_conflicts)
+    for name in ("prompt", "completion", "total", "reasoning", "cached", "tool_tokens", "observed_minimum"):
+        value = getattr(usage, name)
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            value, invalid = None, True
+        counts[name] = value
+    adapter = usage.adapter if usage.adapter in ("openai_compat", "gemini_native") else "legacy"
+    safe = Usage(**counts, adapter=adapter, requires_reported_total=bool(usage.requires_reported_total),
+                 invalid_fields=("invalid_usage",) if invalid else ())
+    elapsed = response.elapsed
+    valid_time = type(elapsed) in (int, float) and 0 <= elapsed < 2**63 / 1000
+    stats = request_stats(ChatResult("", None, safe, elapsed=elapsed if valid_time else 0), state.tariff)
+    if not valid_time:
+        stats = replace(stats, elapsed_ms=None)
+    return replace(state, stats=stats, cached_tokens=safe.cached, finish_reason=None)
 
 
 class SessionExecution:
@@ -182,7 +203,8 @@ class SessionExecution:
             policy.check_text(response.finish_reason or "", "причина завершения")
             policy.check_text(response.content, "ответ модели")
         except ValueError:
-            self._finish(running, Status.FAILED, "blocked_response", search_plan=final_search() if final_search else None)
+            self._finish(_with_blocked_metrics(running, response), Status.FAILED, "blocked_response",
+                         search_plan=final_search() if final_search else None)
             raise
         if not response.content.strip():
             self._finish(running, Status.FAILED, "empty_response", response, search_plan=final_search() if final_search else None)

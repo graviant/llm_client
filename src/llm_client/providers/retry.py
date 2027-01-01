@@ -111,6 +111,11 @@ def limit_dispatch_timeout(callback: Callable[[], float | None]):
 
 
 def dispatch_timeout(default: int | float) -> int | float | None:
+    """Последний рубеж перед транспортом, даже если время не ограничено.
+
+    У адаптеров с dispatch_at_transport вызов регистрирует попытку цепочки.
+    После него не должно оставаться локальных этапов подготовки запроса.
+    """
     callback = _timeout_remaining.get()
     left = callback() if callback is not None else None
     return min(default, left) if left is not None else None

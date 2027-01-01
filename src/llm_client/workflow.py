@@ -1,7 +1,7 @@
 """Последовательное исполнение YAML-сценариев с проверяемым состоянием SQLite."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from decimal import Context, Decimal, ROUND_CEILING, localcontext
 from hashlib import sha256
 import json
@@ -16,7 +16,8 @@ from openai import APIStatusError
 
 from .application import ContextPlan, LLMClient, TaskRequest
 from .catalog import InputError, parse_id
-from .file_policy import ContextChanged, FilePolicy
+from .context.builder import RequiredBudgetExceeded
+from .file_policy import ContextChanged, FileBlocked, FilePolicy
 from .project_loader import read_source
 from .prompt_catalog import PromptCatalog
 from .providers.registry import create_provider
@@ -26,6 +27,8 @@ from .storage import models as m
 from .storage.database import create_session_factory, create_sqlite_engine
 from .storage.entities import RequestStatus
 from .workflow_spec import WorkflowSpec
+from .workflow_reporting import StepOutcome, WorkflowResult, workflow_result
+from .workflow_routing import check_route, check_routes, normalize_routes, require_allowed, resolve_routes, route_policy
 from .usage import account_usage, usage_from_record
 from .providers.base import Usage
 
@@ -51,27 +54,27 @@ class StepPreview:
     estimated_known_tokens: int
     upper_tokens: int
     upper_cost_usd_nano: int | None
-
-
-@dataclass(frozen=True)
-class StepOutcome:
-    name: str
-    status: str
-    request_id: UUID | None
-    answer: str | None = field(default=None, repr=False)
-    error_code: str | None = None
-
-
-@dataclass(frozen=True)
-class WorkflowResult:
-    id: UUID
-    session_id: UUID
-    status: str
-    steps: tuple[StepOutcome, ...]
-    sent_requests: int
-    total_tokens: int | None
-    cost_usd_nano: int | None
-    error_code: str | None = None
+    profile: str = ""
+    provider: str = ""
+    model: str = ""
+    endpoint: str = ""
+    context: str = "default"
+    preset: str | None = None
+    fingerprint: str = ""
+    external: bool = False
+    blocked: bool = False
+    source: str = ""
+    overridden: bool = False
+    tokenizer: str = ""
+    tokenizer_version: str = ""
+    tokenizer_safety: float | None = None
+    context_window: int | None = None
+    usable_context: int | None = None
+    max_output: int | None = None
+    requested_preset: str | None = None
+    files: tuple[str, ...] = ()
+    data_types: tuple[str, ...] = ()
+    conditional: bool = False
 
 
 class WorkflowStop(RuntimeError):
@@ -107,6 +110,33 @@ def _jsonable(obj):
     return json.loads(json.dumps(obj, ensure_ascii=False))
 
 
+def _read_cli_input(path: Path):
+    """Текст и отпечаток получаем из одних байтов, без повторного открытия."""
+    checked = FilePolicy().require(path)
+    raw = checked.read_bytes()
+    if FilePolicy().require(path) != checked:
+        raise InputError("Источник изменился при чтении.")
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    return text, (str(checked), sha256(raw).hexdigest())
+
+
+def _check_cli_inputs(sources, policy):
+    # Эти файлы могут быть вне корня проекта. Их пути не входят в сообщения.
+    for name, digest in sources:
+        path = Path(name)
+        if not path.is_absolute() or policy.require(path) != path:
+            raise InputError("Источник недоступен.")
+        if sha256(path.read_bytes()).hexdigest() != digest or FilePolicy().require(path) != path:
+            raise InputError("Исходные данные изменились. Повторите предпросмотр.")
+
+
+def _route(definition, name):
+    # В старом формате получатель уже закреплён, даже при неявном model.
+    if "route_version" not in definition and "routes" not in definition:
+        return {**definition, "model": definition["model_name"]}
+    return definition["routes"][name]
+
+
 def _task(original, step, inputs):
     # Результаты других ролей остаются данными в user, не system.
     return json.dumps({"original_task": original, "step_task": step.task, "inputs": inputs},
@@ -130,8 +160,10 @@ class WorkflowRunner:
         self.write_engine = create_sqlite_engine(self.database, immediate=True)
         self.write_factory = create_session_factory(self.write_engine)
         self.base_dir = Path(base_dir).resolve()
-        self.client = LLMClient(self.base_dir, database=self.database,
-                                provider_factory=provider_factory, log=log)
+        # Диагностика одиночного запроса содержит пути и появляется до
+        # проверки всей цепочки. Не транслируем её подписчику WorkflowRunner.
+        self.client = LLMClient(self.base_dir, database=self.database, provider_factory=provider_factory)
+        self._log = log
         self.clock = clock
 
     def __enter__(self):
@@ -183,16 +215,16 @@ class WorkflowRunner:
         return db.scalar(sa.select(m.Message.content).where(m.Message.request_id == rid,
                          m.Message.session_id == run.session_id, m.Message.role == "assistant"))
 
-    def _files(self, root, files):
+    def _files(self, root, files, policy=None):
         out = {}
         for file in files:
             path = Path(file)
             original = path if path.is_absolute() else root / path
-            policy = FilePolicy()
-            checked = policy.require(original)
+            access = policy or FilePolicy()
+            checked = access.require(original)
             if not checked.is_relative_to(root):
                 raise InputError("Материалы цепочки должны находиться в проекте.")
-            source = read_source(checked, policy=policy)
+            source = read_source(checked, policy=access)
             if FilePolicy().require(original) != source.path or not source.path.is_relative_to(root):
                 raise InputError("Материалы изменились при чтении.")
             out[checked.relative_to(root).as_posix()] = source.sha256
@@ -204,13 +236,15 @@ class WorkflowRunner:
     @staticmethod
     def _req(definition, step, root, pid, sid, inputs, *, dry_run=False, rid=None):
         files = [root / path for path, _ in definition["files"]]
+        route = _route(definition, step.name)
         return TaskRequest(task=_task(definition["task"], step, inputs),
                            project_id=pid, session_id=sid, new_session=sid is None,
-                           request_id=rid, model=definition["profile"], context=definition["context"],
-                           preset=definition["preset"], prompt=step.prompt,
-                           files=files, no_files=not files, dry_run=dry_run, include_history=False)
+                           request_id=rid, model=route["profile"], context=route["context"],
+                           preset=route["preset"], prompt=step.prompt,
+                           files=files, no_files=not files, dry_run=dry_run, include_history=False, workflow_step=True)
 
-    def _prepare(self, spec, project_id, task, files, model, context, preset, limits):
+    def _prepare(self, spec, project_id, task, files, model, context, preset, limits, *,
+                 role_profiles=None, step_profiles=None, allow_external_profiles=(), routes=None, cli_inputs=()):
         spec = WorkflowSpec.from_mapping(spec.as_mapping())
         files = tuple(files)
         if not isinstance(task, str) or not task.strip():
@@ -221,39 +255,67 @@ class WorkflowRunner:
             root = self._project(db, pid)
         if not isinstance(limits, WorkflowLimits):
             raise InputError("Требуется WorkflowLimits.")
-        definition = {"spec": _jsonable(spec.as_mapping()), "task": task.strip(), "files": self._files(root, files),
+        requested = normalize_routes(spec, role_profiles, step_profiles, allow_external_profiles)
+        if routes is None:
+            routes = resolve_routes(self.base_dir, spec, model, context, preset, requested)
+        policy = route_policy(self.base_dir, routes)
+        try:
+            checked = self._files(root, files, policy)
+        except (OSError, ValueError):
+            raise InputError("Материалы цепочки недоступны.") from None
+        definition = {"spec": _jsonable(spec.as_mapping()), "task": task.strip(), "files": checked,
+                      "route_version": 1, "requested_routes": requested, "routes": routes,
                       "profile": model, "context": context, "preset": preset, "limits": asdict(limits),
                       "requested_model": model, "requested_preset": preset,
                       "requested_files": [str(f) for f in files], "prompt_hashes": {}}
+        if cli_inputs:
+            definition["cli_inputs"] = _jsonable(cli_inputs)
         previews = []
+        names = tuple(path for path, _ in checked)
+        if any(not path.isprintable() for path in names):
+            raise InputError("Недопустимое имя материала цепочки.")
         for step in spec.steps:
             # Будущие результаты не подменяем вымышленным текстом.
-            plan = self.client.run(self._req(definition, step, root, pid, None, {},
-                                             dry_run=True))
+            try:
+                plan = self.client.run(self._req(definition, step, root, pid, None, {}, dry_run=True))
+            except (FileBlocked, ContextChanged, OSError):
+                raise InputError("Материалы или инструкция цепочки недоступны.") from None
+            route = routes[step.name]
+            check_route(self.base_dir, route, plan)
             if not previews:
-                definition.update(profile=plan.profile, model_name=plan.model, endpoint=plan.base_url, preset=plan.preset)
-            if plan.profile != definition["profile"] or plan.model != definition["model_name"] or (
-                    tuple(plan.source_hashes) != tuple(d for _, d in definition["files"])):
+                definition.update(profile=plan.profile, model_name=plan.model, endpoint=route["endpoint"],
+                                  preset=plan.preset)
+            if tuple(plan.source_hashes) != tuple(d for _, d in definition["files"]):
                 raise InputError("Модель или материалы изменились во время предпросмотра.")
             old_hash = definition["prompt_hashes"].setdefault(step.prompt, plan.instruction_sha256)
             if old_hash != plan.instruction_sha256:
                 raise InputError("Инструкция изменилась во время предпросмотра.")
             tokens, cost = _upper(plan)
-            previews.append(StepPreview(step.name, plan.prompt_name, step.inputs, plan.estimated_tokens, tokens, cost))
+            kinds = ("task", "instruction") + (("files",) if names else ()) + (("inputs",) if step.inputs else ())
+            previews.append(StepPreview(step.name, plan.prompt_name, step.inputs, plan.estimated_tokens, tokens, cost,
+                                        files=names, data_types=kinds, **route))
+        if self._log is not None:
+            self._log(f"[workflow] Проверка плана, шагов: {len(previews)}")
+        self._validate_prepared(definition, root, preview=True)
         return pid, _jsonable(definition), tuple(previews)
 
     def preview(self, spec, project_id, task, *, files=(), model=None, context="default",
-                preset=None, limits=WorkflowLimits()):
-        return self._prepare(spec, project_id, task, files, model, context, preset, limits)[2]
+                preset=None, limits=WorkflowLimits(), role_profiles=None, step_profiles=None,
+                allow_external_profiles=(), _cli_inputs=()):
+        return self._prepare(spec, project_id, task, files, model, context, preset, limits,
+                             role_profiles=role_profiles, step_profiles=step_profiles,
+                             allow_external_profiles=allow_external_profiles, cli_inputs=_cli_inputs)[2]
 
     def start(self, spec, project_id, task, *, files=(), model=None, context="default",
-              preset=None, limits=WorkflowLimits(), run_id=None):
+              preset=None, limits=WorkflowLimits(), run_id=None, role_profiles=None,
+              step_profiles=None, allow_external_profiles=(), on_preview=None, _cli_inputs=()):
         rid = parse_id(run_id, "run_id") if run_id is not None else uuid4()
         pid = parse_id(project_id, "project_id")
         spec = WorkflowSpec.from_mapping(spec.as_mapping())
         files = tuple(files)
         if not isinstance(task, str) or not isinstance(limits, WorkflowLimits):
             raise InputError("Некорректная задача или лимиты.")
+        requested = normalize_routes(spec, role_profiles, step_profiles, allow_external_profiles)
         # Повтор UUID не перечитывает удалённые исходники и не отправляет запрос.
         with self.factory() as db:
             old = db.get(m.WorkflowRun, rid)
@@ -262,16 +324,22 @@ class WorkflowRunner:
                     old.definition["task"] != task.strip() or old.definition["requested_files"] != [str(f) for f in files]
                     or old.definition["requested_model"] != model or old.definition["context"] != context
                     or old.definition["requested_preset"] != preset or old.definition["limits"] != asdict(limits)
+                    or old.definition.get("requested_routes", normalize_routes(spec)) != requested
                 ):
                     raise InputError("UUID уже принадлежит другой цепочке.")
                 return self.status(rid)
-        pid, definition, _ = self._prepare(spec, pid, task, files, model, context, preset, limits)
-        return self._start_prepared(rid, pid, definition)
+        started = self.clock()
+        pid, definition, previews = self._prepare(spec, pid, task, files, model, context, preset, limits,
+                                                  cli_inputs=_cli_inputs, **requested)
+        if on_preview is not None:
+            on_preview(previews)
+        return self._start_prepared(rid, pid, definition, started_clock=started)
 
     def _start_prepared(self, rid, pid, definition, *, started_clock=None):
         spec = WorkflowSpec.from_mapping(definition["spec"])
         try:
             with self.write_factory.begin() as db:
+                self._validate_prepared(definition, self._project(db, pid))
                 session = m.ChatSession(project_id=pid, title=f"Workflow: {spec.name}")
                 db.add(session)
                 db.flush()
@@ -284,8 +352,10 @@ class WorkflowRunner:
         except IntegrityError:
             with self.factory() as db:
                 old = db.get(m.WorkflowRun, rid)
-                if old is None or old.project_id != pid or old.definition != definition:
+                if old is None or old.project_id != pid:
                     raise
+                if {k: v for k, v in old.definition.items() if k != "elapsed_ms"} != definition:
+                    raise InputError("UUID уже принадлежит другой цепочке.") from None
             return self.status(rid)
         return self._execute(rid)
 
@@ -293,19 +363,7 @@ class WorkflowRunner:
         rid = parse_id(run_id, "run_id")
         with self.factory() as db:
             run = self._run(db, rid)
-            steps = []
-            for s in self._steps(db, rid):
-                last = db.scalar(sa.select(m.WorkflowAttempt).where(m.WorkflowAttempt.step_id == s.id)
-                                 .order_by(m.WorkflowAttempt.position.desc()).limit(1))
-                steps.append(StepOutcome(s.name, s.status, s.result_id or (last.id if last else None),
-                                         self._answer(db, run, s.result_id) if s.result_id else None,
-                                         last.error_code if last else None))
-            sent = [a for a in self._attempts(db, rid) if a.sent]
-            def sum_known(name):
-                values = [getattr(a, name) for a in sent]
-                return sum(values) if all(v is not None for v in values) else None
-            return WorkflowResult(rid, run.session_id, run.status, tuple(steps), len(sent),
-                                  sum_known("actual_tokens"), sum_known("actual_cost"), run.error_code)
+            return workflow_result(db, run, self._steps(db, rid), self._attempts(db, rid), self._answer)
 
     def cancel(self, run_id):
         rid = parse_id(run_id, "run_id")
@@ -365,15 +423,84 @@ class WorkflowRunner:
         return account_usage(usage.for_endpoint(req.provider, req.model_name, endpoint,
                                                  tariff_provider=tariff.get("provider")))
 
+    def _validate_routes(self, definition, *, preview=False, name=None, plan=None):
+        try:
+            routes = definition.get("routes")
+            if "route_version" not in definition and "routes" not in definition:
+                # При восстановлении 0.8.0 сравниваем только зафиксированные
+                # тогда поля, не приписываем старым запросам новый отпечаток.
+                spec = WorkflowSpec.from_mapping(definition["spec"])
+                routes = resolve_routes(self.base_dir, spec, definition["profile"], definition["context"],
+                                        definition["preset"], normalize_routes(spec))
+                old = _route(definition, "")
+                # В 0.8.0 адрес плана включал нестандартный путь. Не сравниваем
+                # его с сокращённой подписью для публикации в 0.8.1.
+                if (plan is not None and plan.base_url != old["endpoint"]) or any(
+                        any(r[k] != old[k] for k in ("profile", "model", "context", "preset"))
+                        for r in routes.values()):
+                    raise WorkflowStop("FAILED", "model_changed")
+            else:
+                steps = definition["spec"]["steps"]
+                if definition["route_version"] != 1 or set(routes) != {s["name"] for s in steps}:
+                    raise WorkflowStop("FAILED", "model_changed")
+                if not preview:
+                    require_allowed(routes)
+                    requested = definition["requested_routes"]
+                    special = (requested["role_profiles"] or requested["step_profiles"]
+                               or definition["spec"].get("role_profiles") or any(s.get("profile") for s in steps))
+                    if special and any(r["external"] and r["profile"] not in requested["allow_external_profiles"]
+                                       for r in routes.values()):
+                        raise WorkflowStop("FAILED", "external_not_allowed")
+            return check_routes(self.base_dir, routes, name, plan)
+        except (OSError, ValueError, TypeError, KeyError):
+            raise WorkflowStop("FAILED", "model_changed") from None
+
+    def _validate_sources(self, definition, root, policy, *, messages=()):
+        try:
+            policy.check_text(json.dumps(definition, ensure_ascii=False), "план цепочки")
+            _check_cli_inputs(definition.get("cli_inputs", ()), policy)
+            policy.check_text(definition["task"], "задача")
+            for step in definition["spec"]["steps"]:
+                policy.check_text(step["task"], "задача шага")
+            for msg in messages:
+                policy.check_text(msg["content"], "контекст запроса")
+            expected = definition["files"]
+            actual = self._files(root, [path for path, _ in expected], policy)
+            if _jsonable(actual) != _jsonable(expected):
+                raise WorkflowStop("FAILED", "inputs_changed")
+        except (ValueError, OSError):
+            raise WorkflowStop("FAILED", "inputs_changed") from None
+        try:
+            for prompt, digest in definition["prompt_hashes"].items():
+                _, instruction = PromptCatalog(self.base_dir, policy).load(prompt)
+                if sha256(instruction.encode()).hexdigest() != digest:
+                    raise WorkflowStop("FAILED", "prompt_changed")
+            # Отзыв доступа во время чтения не должен остаться в кэше правил.
+            fresh = FilePolicy()
+            directory = fresh.require(self.base_dir / "prompts", directory=True)
+            for prompt in definition["prompt_hashes"]:
+                path = fresh.require(directory / f"{prompt}.md")
+                if path.parent != directory or not path.is_file():
+                    raise WorkflowStop("FAILED", "prompt_changed")
+        except (ValueError, OSError):
+            raise WorkflowStop("FAILED", "prompt_changed") from None
+
+    def _validate_prepared(self, definition, root, *, preview=False):
+        if not preview:
+            require_allowed(definition["routes"])
+        try:
+            policy = self._validate_routes(definition, preview=preview)
+            self._validate_sources(definition, root, policy)
+        except WorkflowStop as exc:
+            raise InputError(f"План цепочки недействителен: {exc.code}.") from None
+
     def _guard(self, rid, aid, owner, step, plan):
         with self.write_factory.begin() as db:
             run = self._run(db, rid)
-            remaining = self._check(run, owner)
+            self._check(run, owner)
             definition = run.definition
-            if (plan.profile, plan.model, plan.base_url, plan.context, plan.preset) != (
-                    definition["profile"], definition["model_name"], definition["endpoint"],
-                    definition["context"], definition["preset"]):
-                raise WorkflowStop("FAILED", "model_changed")
+            policy = self._validate_routes(definition, name=step.name, plan=plan)
+            self._validate_sources(definition, self._project(db, run.project_id), policy, messages=plan.messages)
             if plan.instruction_sha256 != definition["prompt_hashes"][step.prompt] or (
                 tuple(plan.source_hashes) != tuple(d for _, d in definition["files"])
             ):
@@ -385,7 +512,8 @@ class WorkflowRunner:
                 raise WorkflowStop("LIMIT", "request_limit")
             # Причина завершения попытки не определяет достоверность статистики.
             # При повторном запуске читаем неизменяемые данные исходного запроса.
-            accounting = {a.id: self._accounting(db.get(m.LLMRequest, a.id), definition["endpoint"])
+            endpoints = {s.id: _route(definition, s.name)["endpoint"] for s in self._steps(db, rid)}
+            accounting = {a.id: self._accounting(db.get(m.LLMRequest, a.id), endpoints[a.step_id])
                           for a in sent}
             def used(actual, upper):
                 values = []
@@ -413,54 +541,42 @@ class WorkflowRunner:
                 raise WorkflowStop("UNKNOWN", "duplicate_attempt")
             attempt.status = "RUNNING"
             attempt.upper_tokens, attempt.upper_cost = tokens, cost
-            return remaining
+            return self._check(run, owner)
 
-    def _send_guard(self, rid, aid, owner):
-        with self.factory() as db:
-            run = self._run(db, rid)
-            self._check(run, owner)
-            root = self._project(db, run.project_id)
-            expected = run.definition["files"]
-            attempt = db.get(m.WorkflowAttempt, aid)
-            step = db.get(m.WorkflowStep, attempt.step_id)
-            prompt = run.definition["spec"]["steps"][step.position]["prompt"]
-            prompt_hash = run.definition["prompt_hashes"][prompt]
-        try:
-            actual = _jsonable(self._files(root, [path for path, _ in expected]))
-        except (ValueError, OSError):
-            raise WorkflowStop("FAILED", "inputs_changed") from None
-        if actual != expected:
-            raise WorkflowStop("FAILED", "inputs_changed")
+    def _send_guard(self, rid, aid, owner, expected, plan):
         # Атомарно фиксируем отправку после всех проверок, непосредственно
         # перед вызовом провайдера. С этого момента исход может быть неизвестен.
         with self.write_factory.begin() as db:
-            self._check(self._run(db, rid), owner)
+            run = self._run(db, rid)
+            self._check(run, owner)
+            if run.definition != expected:
+                raise WorkflowStop("FAILED", "model_changed")
             attempt = db.get(m.WorkflowAttempt, aid)
             if attempt.sent or attempt.status != "RUNNING":
                 raise WorkflowStop("UNKNOWN", "duplicate_attempt")
-            # Повторно читаем с актуальными правилами после блокировки записи: правила подготовки в кеше могли устареть.
-            try:
-                for _ in range(2):
-                    _, instruction = PromptCatalog(self.base_dir, FilePolicy()).load(prompt)
-                    if sha256(instruction.encode()).hexdigest() != prompt_hash:
-                        raise WorkflowStop("FAILED", "prompt_changed")
-                policy = FilePolicy()
-                directory = policy.require(self.base_dir / "prompts", directory=True)
-                path = policy.require(directory / f"{prompt}.md")
-                if path.parent != directory or not path.is_file():
-                    raise WorkflowStop("FAILED", "prompt_changed")
-            except (ValueError, OSError):
-                raise WorkflowStop("FAILED", "prompt_changed") from None
-            remaining = self._check(self._run(db, rid), owner)
+            step = db.get(m.WorkflowStep, attempt.step_id)
+            policy = self._validate_routes(expected, name=step.name, plan=plan)
+            root = self._project(db, run.project_id)
+            self._validate_sources(expected, root, policy, messages=plan.messages)
+            # Повторяем с новой политикой: доступ или модель могли измениться
+            # в процессе чтения файлов и инструкций.
+            policy = self._validate_routes(expected, name=step.name, plan=plan)
+            self._validate_sources(expected, root, policy, messages=plan.messages)
+            remaining = self._check(run, owner)
             attempt.sent = True
             return remaining
 
     def _release(self, rid, owner, status, code=None):
         with self.write_factory.begin() as db:
-            db.execute(sa.update(m.WorkflowRun).where(m.WorkflowRun.id == rid, m.WorkflowRun.owner == owner)
-                       .values(owner=None, status=status, error_code=code))
+            run = self._run(db, rid)
+            if run.owner == owner:
+                elapsed = self.clock() - run.started_clock
+                elapsed_ms = round(elapsed * 1000) if math.isfinite(elapsed) and elapsed >= 0 else None
+                if "route_version" in run.definition:
+                    run.definition = {**run.definition, "elapsed_ms": elapsed_ms}
+                run.owner, run.status, run.error_code = None, status, code
 
-    def _settle(self, rid, owner, sid, aid, error=None):
+    def _settle(self, rid, owner, sid, aid, error=None, elapsed_ms=None):
         with self.write_factory.begin() as db:
             run = self._run(db, rid)
             self._owner(run, owner)
@@ -470,7 +586,9 @@ class WorkflowRunner:
                 raise WorkflowStop("UNKNOWN", "foreign_request")
             inconsistent = False
             if req is not None:
-                accounting = self._accounting(req, run.definition["endpoint"])
+                if attempt.sent and req.elapsed_ms is None and elapsed_ms is not None:
+                    req.elapsed_ms = elapsed_ms
+                accounting = self._accounting(req, _route(run.definition, step.name)["endpoint"])
                 attempt.actual_tokens = accounting.total
                 inconsistent = accounting.inconsistent
                 attempt.actual_cost = (req.cost_usd_nano if not inconsistent and accounting.total is not None
@@ -478,7 +596,8 @@ class WorkflowRunner:
             if req is not None and req.status == "COMPLETED":
                 attempt.sent = True
                 answer = self._answer(db, run, aid)
-                step.result_id = aid
+                if answer:
+                    step.result_id = aid
                 limits = run.definition["limits"]
                 if not answer or req.finish_reason != "stop":
                     code = "incomplete_response"
@@ -504,7 +623,10 @@ class WorkflowRunner:
                 attempt.status = "NOT_SENT"
                 step.status = "FAILED"
                 # Клиент может обнаружить отзыв доступа ещё до _send_guard.
-                code = "inputs_changed" if isinstance(error, ContextChanged) else "preflight_error"
+                if isinstance(error, RequiredBudgetExceeded):
+                    code = "context_limit"
+                else:
+                    code = "inputs_changed" if isinstance(error, ContextChanged) else "preflight_error"
             elif isinstance(error, RateLimitExceeded) or (
                 isinstance(error, APIStatusError) and error.status_code in {400, 401, 403, 404, 429}
             ):
@@ -552,9 +674,16 @@ class WorkflowRunner:
             return False
         if sent and status is None:
             raise WorkflowStop("UNKNOWN", "missing_registered_request")
-        if not retry_unknown:
-            self._settle(rid, owner, step_id, aid)
-            raise WorkflowStop("UNKNOWN", "outcome_unknown")
+        if not retry_unknown or status == "FAILED":
+            # До остановки расход мог сохраниться только в LLMRequest.
+            # Закрываем старую попытку до расчёта остатка следующей.
+            state, code = self._settle(rid, owner, step_id, aid)
+            if state == "COMPLETED":
+                return True
+            if not retry_unknown:
+                raise WorkflowStop(state, code)
+            if state == "FAILED":
+                return False
         if status == "RUNNING":
             final = self.client.confirm_stopped(aid, RequestStatus.INTERRUPTED,
                                                 project_id=pid, session_id=session)
@@ -581,7 +710,10 @@ class WorkflowRunner:
             with self.factory() as db:
                 run = self._run(db, rid)
                 definition, pid, session = run.definition, run.project_id, run.session_id
-                root = self._project(db, pid)
+                try:
+                    root = self._project(db, pid)
+                except (ValueError, OSError):
+                    raise WorkflowStop("FAILED", "inputs_changed") from None
                 ordered = self._steps(db, rid)
                 ids = [s.id for s in ordered]
             spec = WorkflowSpec.from_mapping(definition["spec"])
@@ -599,6 +731,13 @@ class WorkflowRunner:
                     run = self._run(db, rid)
                     self._check(run, owner)
                     row = db.get(m.WorkflowStep, step_id)
+                    # Неотправленный повтор не отменяет неопределённый итог
+                    # последней реальной отправки. Разрешение одноразовое.
+                    previous = db.scalar(sa.select(m.WorkflowAttempt).where(
+                        m.WorkflowAttempt.step_id == step_id, m.WorkflowAttempt.sent.is_(True)
+                    ).order_by(m.WorkflowAttempt.position.desc()).limit(1))
+                    if previous is not None and previous.status == "UNKNOWN" and not retry_unknown:
+                        raise WorkflowStop("UNKNOWN", "outcome_unknown")
                     by_name = {s.name: s for s in self._steps(db, rid)}
                     if any(by_name[n].status != "COMPLETED" for n in step.depends_on):
                         raise WorkflowStop("FAILED", "dependency_incomplete")
@@ -606,26 +745,41 @@ class WorkflowRunner:
                     if any(v is None for v in inputs.values()):
                         raise WorkflowStop("FAILED", "missing_input")
                     row.inputs = [str(by_name[n].result_id) for n in step.inputs]
-                    row.status, row.result_id = "RUNNING", None
+                    # Ссылка принадлежит последнему полученному ответу, а не
+                    # новой попытке. Заменяем её в _settle только вместе с ответом.
+                    row.status = "RUNNING"
                     ordinal = db.scalar(sa.select(sa.func.count()).select_from(m.WorkflowAttempt)
                                         .where(m.WorkflowAttempt.step_id == step_id))
                     db.add(m.WorkflowAttempt(id=aid, step_id=step_id, position=ordinal, status="READY", sent=False))
                 error = None
+                dispatched = None
+                plan = None
+
+                def before_send(prepared):
+                    nonlocal plan
+                    plan = prepared
+                    return self._guard(rid, aid, owner, step, prepared)
+
+                def send_guard():
+                    nonlocal dispatched
+                    remaining = self._send_guard(rid, aid, owner, definition, plan)
+                    dispatched = self.clock()
+                    return remaining
+
                 try:
-                    expected_files = definition["files"]
-                    try:
-                        actual_files = _jsonable(self._files(root, [path for path, _ in expected_files]))
-                    except (ValueError, OSError):
-                        raise WorkflowStop("FAILED", "inputs_changed") from None
-                    if actual_files != expected_files:
-                        raise WorkflowStop("FAILED", "inputs_changed")
+                    if self._log is not None:
+                        self._log(f"[workflow] Подготовка шага, попытка: {ordinal + 1}")
+                    policy = self._validate_routes(definition)
+                    self._validate_sources(definition, root, policy)
                     with limit_retries(1):
                         self.client.run(self._req(definition, step, root, pid, session, inputs, rid=aid),
-                                        before_send=lambda p: self._guard(rid, aid, owner, step, p),
-                                        send_guard=lambda: self._send_guard(rid, aid, owner))
+                                        before_send=before_send, send_guard=send_guard)
                 except Exception as exc:
                     error = exc
-                state, code = self._settle(rid, owner, step_id, aid, error)
+                elapsed = self.clock() - dispatched if dispatched is not None else None
+                elapsed_ms = (round(elapsed * 1000) if elapsed is not None and math.isfinite(elapsed)
+                              and 0 <= elapsed < 2**63 / 1000 else None)
+                state, code = self._settle(rid, owner, step_id, aid, error, elapsed_ms)
                 if state != "COMPLETED":
                     raise WorkflowStop(state, code)
             terminal, code = "COMPLETED", None
