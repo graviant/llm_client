@@ -50,6 +50,11 @@ def generate_labeled_dataset(count: int = 60) -> list[dict]:
     return messages
 
 
+def unsigned(line):
+    """Сведения эталона сообщает ассистент. Подпись автора не меняет сам факт."""
+    return line.removeprefix("Ассистент: ")
+
+
 def benchmark_compression():
     history = generate_labeled_dataset()
     prefix, recent = history[:-4], history[-4:]
@@ -58,7 +63,7 @@ def benchmark_compression():
     summary = build_history_summary(prefix)
     if "3.10" not in initial.summary_text or not updated or updated != summary:
         raise AssertionError("Повторное сжатие не воспроизводит обновлённое резюме")
-    lines = set(summary.summary_text.splitlines())
+    lines = {unsigned(x) for x in summary.summary_text.splitlines()}
     lines.discard(f"РЕЗЮМЕ ({len(prefix)//2} пар)")
     critical = len(lines.intersection(CRITICAL))
     facts = len(lines.intersection(FACTS))

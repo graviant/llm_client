@@ -4,7 +4,7 @@ from hashlib import sha256
 import re
 from uuid import UUID
 
-VERSION = "summary-8"
+VERSION = "summary-9"
 # strong сохраняет явные факты, medium любые утверждения, light всё, кроме пустых реплик и повторов.
 LEVELS = ("strong", "medium", "light")
 DEFAULT_LEVEL = "medium"
@@ -44,14 +44,18 @@ def _keys(messages):
 
 # Разбираем только явные решения. Неоднозначную формулировку сохраняем дословно.
 _LEAD = (r"(?:(?:итак|хорошо|ладно|ок|окей|да|значит|вс[её]|в итоге|решили|принято|решено|"
-         r"решение|итог|хотя нет|нет|вс[её][- ]таки|вс[её] же)\s*[:,—-]?\s+|(?:теперь|сейчас|отныне|с сегодняшнего дня|официально|"
+         r"решение|итог|хотя нет|нет|вс[её][- ]таки|вс[её] же)\s*[:,—-]?\s+|"
+         # «Отмена: …» отменяет само решение, поэтому двоеточие не допускаем.
+         r"(?:отбой|отмена|передумал\w*)\s*[,.!—–-]\s+|(?:теперь|сейчас|отныне|с сегодняшнего дня|официально|"
          r"окончательно|мы|в проекте|для проекта)\s*,?\s+)*")
 _PYTHON = r"python\s*(?:верси[июя]\s+|v)?"
+_RETURN = (r"(?:возвращаемся|вернулись|откатываемся|откатились)\s+(?:(?:обратно|назад)\s+)?(?:на|к|до)"
+           r"|оста[её]мся на")
 _VERSION = re.compile(
     rf"^{_LEAD}(?:(?:я|мы)\s+(?:(?:тут|вот|уже|сегодня)\s+)*обновил(?:ся|ись)\s*,\s*)?(?:"
     r"(?:(?:я\s+)?пиш(?:у|ем)\s+(?:пока\s+)?на|используется|используем|используй(?:те)?|будем использовать|решено использовать|"
     r"решили использовать|решили перейти на|переходим на|перейди(?:те)? на|перешли на|"
-    r"переводим проект на|проект переводим на|оста[её]мся на|начинаем проект на|работаем на|выбрали|выбираем|"
+    rf"переводим проект на|проект переводим на|{_RETURN}|начинаем проект на|работаем на|выбрали|выбираем|"
     r"бер[её]м|обновляемся до|обновились до|утверждена версия)\s+"
     rf"(?:(?:(?:более\s+)?новую\s+)?версию\s+)?{_PYTHON}"
     rf"|(?:теперь|отныне)\s+(?:у нас\s+)?{_PYTHON}"
@@ -97,11 +101,31 @@ _REVOKE = re.compile(
     r"(?:принято|утверждено|согласовано|решено|решение|окончательно)\b"
     r"|^(?:(?:но|и|правда|однако)[,\s]+)?(?:только|лишь|разве что)\s+"
     r"(?:если|когда|после(?!\s+(?:этого|чего)\b)|при (?:условии|успе\w+))\b"
-    r"|^(?:отбой|отмена|передумал\w*)\b"
+    # «Отмена бесплатная за сутки» описывает правило, а не отзывает решение.
+    r"|^(?:отбой|передумал\w*|отмена(?=\s*(?:[.!,—–-]|$|решени)))\b"
     r"|^(?:но\s+)?при условии\b"
     r"|^(?:(?:но|и)\s+)?если\b[^,]*(?:,\s*(?:конечно|разумеется))?[.!]?$"
     r"|^(?:соглас\w+|как думаешь|что думаешь|что скажешь|стоит ли|подходит(?=\s*\?)|(?:верно|правильно)(?=\s*\?)|"
     r"что выбрать|что выбираем|какой вариант)\b.*\?$", re.I)
+_NUMBER = r"\d+(?:\.\d+)+(?![\w+])"
+_PRIOR = (rf"(?:{_RETURN}|оставляем)\s+(?:прежн|стар|предыдущ)\w*\s+верси\w*(?:\s+python)?"
+          r"(?=\s*(?:[.,;!]|$))")
+_CANCEL_WORD = re.compile(r"^(?:отбой|отмена|передумал\w*)[\s.!]*$", re.I)
+# Отмена перехода. Версия может быть названа, подразумеваться или стоять после запятой.
+_CANCEL = re.compile(
+    rf"^{_LEAD}(?:"
+    rf"(?:переход|обновление)(?:\s+python)?(?:\s+с\s+(?:{_PYTHON})?{_NUMBER})?"
+    rf"(?:\s+(?:на|до)\s+(?:(?:{_PYTHON})?(?P<a>{_NUMBER})|python))?\s+отмен(?:[её]н|яется|яем|или|ил)\b"
+    rf"|(?:отменяем|отменяю|отменили|отменил|отмена)\s+(?:переход|обновлени)\w*(?:\s+python)?"
+    rf"(?:\s+(?:на|до)\s+(?:(?:{_PYTHON})?(?P<b>{_NUMBER})|python))?(?=\s*(?:[.,;!—–-]|$))"
+    rf"|(?:пока\s+)?не\s+(?:переходим на|обновляемся до)\s+(?:{_PYTHON})?(?P<c>{_NUMBER})"
+    rf"|(?:на|до)\s+(?:{_PYTHON})?(?P<d>{_NUMBER})\s+(?:пока\s+)?не\s+(?:переходим|обновляемся)\b"
+    rf"|{_PRIOR})", re.I)
+# Обороты отмены не перечислить. Похожее, но неразобранное сообщение требует проверки версии.
+_MAYBE_CANCEL = re.compile(
+    r"отмен|отбой|передум|отклад|отлож|верн[её]м|верну|возвра|откат|оста[её]мся|останемся|оставля|остав[иь]"
+    r"|\bне\s+(?:переход|перейд|обновля|бер|буд|состо|нуж|подош|подход)", re.I)
+_BACK_TO = re.compile(rf"^{_LEAD}(?:{_RETURN}|оставляем)\s+(?:{_PYTHON})?({_NUMBER})[\s.!]*$", re.I)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _OTHER_VERSION = re.compile(r"\d+\.\d+")
 # Поручения и реплики о ходе беседы не являются сведениями о проекте.
@@ -173,10 +197,46 @@ def _decision(statement):
     rest = re.match(r"(?:[,;:]\s*|[—–-]\s+|(?=\()|(?=(?:и|потому что|так как|поскольку)\s))(.+)$",
                     tail, re.I | re.S)
     reason = re.match(r",?\s*(?:потому что|так как|поскольку)\b", tail, re.I)
+    cancelled = _cancellation(rest[1]) if rest else None
+    if cancelled and cancelled[0] not in (None, version) and not cancelled[1]:
+        return "accepted", version, rest[1]
     if (not rest or _OTHER_VERSION.search(tail) and not reason
             or re.match(r"(?:но|однако|кроме|или|либо)\b", rest[1], re.I)):
         return "unclear", version, ""
     return "accepted", version, rest[1]
+
+
+def _cancellation(sentence):
+    """Возвращаем отменённую и новую версии и признак явного решения либо None, если отмены нет."""
+    text = _clean(sentence)
+    if text.endswith("?"):
+        return None
+    if _CANCEL_WORD.match(text):
+        return None, None, False
+    back = _BACK_TO.match(text)
+    if back:
+        return None, back[1], False
+    match = _CANCEL.match(text)
+    if not match:
+        return None
+    tail = re.sub(r"^(?:[,;:—–-]\s*|(?:и|а|поэтому|значит)\s+)+", "", text[match.end():].strip(), flags=re.I)
+    back, found = _BACK_TO.match(tail), _decision(tail)
+    certain = bool(found and found[0] == "accepted")
+    new = found[1] if certain else back[1] if back else None
+    # Условие и «отменён не будет» не отменяют действующее решение.
+    rest = "" if new else re.sub(_PRIOR, "", tail, flags=re.I)
+    if _HEDGE.search(rest) or re.match(r"(?:не|но|однако|кроме)\b", rest, re.I):
+        return None
+    return next((x for x in match.group("a", "b", "c", "d") if x), None), new, certain
+
+
+def _maybe_cancelled(sentence, version):
+    """Фраза о действующей версии похожа на отмену, но точный смысл не разобран."""
+    # «Пока не берём» тоже ставит решение под вопрос, здесь это не оговорка.
+    text = re.sub(r"\bпока\s+(?=не\b)", "", _clean(sentence), flags=re.I)
+    about = re.search(r"python\D*\d", text, re.I) or re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.]*\d)", text)
+    return bool(about and _MAYBE_CANCEL.search(text) and not text.endswith("?")
+                and not _CANCEL.match(text) and not _HEDGE.search(text))
 
 
 def _paragraphs(text):
@@ -267,7 +327,8 @@ def _statements(text):
             continue
         status, version, rest = found
         note = _clean(_sentences(previous)[-1])
-        if _EXAMPLE_NOTE.search(note) or _REVOKE.search(note):
+        # «Отбой.» перед решением отзывает сказанное раньше, а не само это решение.
+        if _EXAMPLE_NOTE.search(note) or _REVOKE.search(note) and not _CANCEL_WORD.match(note):
             status, line = "context", previous + " " + line
         end, adjacent = i, True
         for j in range(i, len(units)):
@@ -310,22 +371,32 @@ def _is_statement(sentence, level="strong", first=False):
             and (_STATE.search(text) or _FACT.search(text)))
 
 
+def _labeled(message):
+    """Слова ассистента не выдаём за решение пользователя."""
+    text = message["content"].strip()
+    return text if message["role"] == "user" else f"Ассистент: {text}"
+
+
 def _nearly_all(pairs):
     """Исходные реплики по порядку без пустых ответов и более ранних точных повторов."""
-    kept = {}
+    blocks = []
     for i, message in enumerate(pairs):
         text = message["content"].strip()
         if not text:
             continue
-        # Короткое «да» или повтор после вопроса несут смысл только вместе с этим вопросом.
+        # Вопрос и ответ несут смысл только вместе. Повтором считаем совпадение всего обмена.
         answer = i > 0 and "?" in pairs[i-1]["content"]
         if _FILLER.match(text) and not answer:
             continue
-        line = text if message["role"] == "user" else f"Ассистент: {text}"
-        key = (line, i if answer else None)
-        kept.pop(key, None)
-        kept[key] = line
-    return list(kept.values())
+        if answer:
+            blocks[-1] += (_labeled(message),)
+        else:
+            blocks.append((_labeled(message),))
+    kept = {}
+    for block in blocks:
+        kept.pop(block, None)
+        kept[block] = None
+    return [line for block in kept for line in block]
 
 
 def extract_facts_and_constraints(pairs: list[dict], level: str = DEFAULT_LEVEL) -> str:
@@ -334,21 +405,36 @@ def extract_facts_and_constraints(pairs: list[dict], level: str = DEFAULT_LEVEL)
         raise ValueError("Неизвестный уровень сжатия истории")
     _keys(pairs)
     constraints, facts = {}, {}
-    version = None
-    user_decided = unclear = False
+    version = doubt = None  # doubt хранит версию из неоднозначной формулировки или «?»
+    past = []  # версии, действовавшие до текущей
+    user_decided = alone = False
+    decided_at = -3
+
+    def accept(found):
+        nonlocal version, doubt
+        if found != version:
+            past.append(version)
+        version, doubt = found, None
+
+    def revert(old=None):
+        nonlocal version, doubt
+        if old == version or not doubt:
+            version = past.pop() if past else None
+        doubt = None
 
     def keep(line, user):
         if _FILLER.match(_clean(line)):
             return False
+        signed = line if user else f"Ассистент: {line}"
         if _CONSTRAINT.search(line):
-            constraints[line] = None
+            constraints[signed] = None
         elif _UNCERTAIN.search(line) and ("python" not in line.casefold() or "?" in line):
             return False
         elif "python" in line.casefold():
             # Сохраняем область действия исторических и частных сведений.
             facts[f"{'Пользователь' if user else 'Ассистент'} (контекст): {line}"] = None
         elif _FACT.search(line):
-            facts[line] = None
+            facts[signed] = None
         else:
             return False
         return True
@@ -356,7 +442,26 @@ def extract_facts_and_constraints(pairs: list[dict], level: str = DEFAULT_LEVEL)
     for i, message in enumerate(pairs):
         user = message["role"] == "user"
         last = None
-        for status, found, line, rest in _statements(message["content"]):
+        statements = list(_statements(message["content"]))
+        settled, vague, other = False, [], False
+        for status, found, line, rest in statements:
+            for sentence in _sentences(line) if user and status == "text" else ():
+                cancel = _cancellation(sentence)
+                if not cancel:
+                    if version and not settled and _maybe_cancelled(sentence, version):
+                        doubt = doubt or "?"
+                    other = other or not _FILLER.match(_clean(sentence))
+                    continue
+                old, new, certain = cancel
+                current = bool(old) and old in (version, doubt)
+                if new and (certain or current or new == version or new in past):
+                    accept(new)
+                    settled = True
+                elif current:
+                    revert(old)
+                    settled = True
+                elif not old and not new:
+                    vague.append(sentence.strip())
             if status != "accepted":
                 stored = keep(line, user)
                 if not user or status != "text":
@@ -384,28 +489,41 @@ def extract_facts_and_constraints(pairs: list[dict], level: str = DEFAULT_LEVEL)
                     else:
                         last = None
                 if status == "unclear" and user and found != version:
-                    unclear = True
+                    doubt, decided_at, alone = found, i, len(statements) == 1
+                    settled = True
                 continue
             # Ответ модели сам по себе не отменяет решение пользователя.
             confirmed = (not user and not rest and _CONFIRM.match(_clean(line)) and not user_decided
                          and not re.search(r"сравни|не принято|гипотез|пример|предложи|если\b",
                                            pairs[i-1]["content"], re.I))
             if user or confirmed:
-                version = found
+                decided_at, alone = i, len(statements) == 1 and not rest and found != version
+                accept(found)
                 user_decided = user
-                unclear = False
+                settled = True
             elif not version:
                 facts[f"Ассистент (без подтверждения): {line}"] = None
             if rest:
                 keep(rest, user)
+        if vague and not settled and version:
+            # Отмену без номера относим к версии, только если прямо перед ней говорили лишь о версии.
+            if i - decided_at <= 2 and alone and not other:
+                revert()
+                settled = True
+            elif i - decided_at <= 2 or any(past) and any(not _CANCEL_WORD.match(_clean(s)) for s in vague):
+                doubt = doubt or "?"
+        if settled:
+            for sentence in vague:
+                if _CANCEL_WORD.match(_clean(sentence)):
+                    facts.pop(sentence, None)
     lines = _nearly_all(pairs) if level == "light" else [*constraints, *facts]
-    if version and unclear:
+    if version and doubt:
         lines.append(f"Ранее решено: Python {version}. Новая формулировка неоднозначна, нужна проверка.")
     elif version:
         lines.append(f"Используется Python {version}")
     if not lines:
         # Не приписываем неизвестным темам решения. Сохраняем исходные реплики дословно.
-        lines = list(dict.fromkeys(m["content"] for m in pairs if m["content"].strip()))
+        lines = list(dict.fromkeys(_labeled(m) for m in pairs if m["content"].strip()))
     return "\n".join(lines)
 
 

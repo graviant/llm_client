@@ -75,7 +75,8 @@ def test_labeled_dialog_levels(level):
     print(f"\nразмеченный, {level}: сокращение {saved:.1%}")
     assert all(x in text for x in (*labeled.CRITICAL, *labeled.FACTS))
     if level != "light":
-        assert saved >= .70 and set(kept) == {*labeled.CRITICAL, *labeled.FACTS}
+        assert saved >= .70 and {labeled.unsigned(x) for x in kept} == {*labeled.CRITICAL, *labeled.FACTS}
+        assert [x for x in kept if not x.startswith("Ассистент: ")] == ["Используется Python 3.12"]
 
 
 @pytest.mark.parametrize("line", [
