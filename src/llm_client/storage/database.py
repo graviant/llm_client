@@ -10,6 +10,20 @@ DEFAULT_DATABASE = Path(__file__).resolve().parents[3] / "data" / "llm_client.sq
 
 
 SUPPORTED_REVISIONS = frozenset({"0001", "0002", "0003", "0004", "0005"})
+SEMANTIC_REVISIONS = frozenset({"0006"})
+
+
+# Столбцы ревизии 0001. Следующие миграции их только дополняют.
+_CORE_COLUMNS = {
+    "alembic_version": {"version_num"},
+    "projects": {"id", "created_at", "name", "root_path", "root_key", "snapshot_enabled"},
+    "sessions": {"id", "created_at", "project_id", "title", "updated_at", "revision", "selected_files",
+                 "import_hash"},
+    "llm_requests": {"id", "created_at", "session_id", "status", "profile_name", "provider", "model_name",
+                     "parameters", "plan_metadata", "started_at", "finished_at", "finish_reason", "error_code",
+                     "prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens", "elapsed_ms",
+                     "cost_usd_nano"},
+}
 
 
 def _known_schema(connection: sqlite3.Connection) -> bool:
@@ -18,10 +32,20 @@ def _known_schema(connection: sqlite3.Connection) -> bool:
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name IN ('alembic_version', 'projects', 'sessions', 'llm_requests')"
     ).fetchall()
-    if len(tables) != 4:
+    if len(tables) != len(_CORE_COLUMNS):
         return False
+    # Совпадения имён таблиц мало: сверяем и обязательные столбцы.
+    for table, columns in _CORE_COLUMNS.items():
+        if not columns <= {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+            return False
     revisions = connection.execute("SELECT version_num FROM alembic_version LIMIT 2").fetchall()
-    return len(revisions) == 1 and revisions[0][0] in SUPPORTED_REVISIONS
+    return len(revisions) == 1 and revisions[0][0] in (SUPPORTED_REVISIONS | SEMANTIC_REVISIONS)
+
+
+def _still_empty(connection: sqlite3.Connection) -> bool:
+    # После создания движка файл могла заполнить другая программа. Ноль страниц
+    # означает, что в нём нет ни таблиц, ни заголовка с чужими настройками.
+    return connection.execute("PRAGMA page_count").fetchone() == (0,)
 
 
 class DatabaseBusy(ValueError):
@@ -83,7 +107,7 @@ def create_sqlite_engine(path: str | Path = DEFAULT_DATABASE, *, immediate: bool
         # Явный BEGIN распространяет транзакцию и на DDL в sqlite3 Python 3.10+.
         connection.isolation_level = None
         if (wal and connection.execute("PRAGMA journal_mode").fetchone() != ("wal",)
-                and (new_file or _known_schema(connection))):
+                and (new_file and _still_empty(connection) or _known_schema(connection))):
             if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                 raise RuntimeError("SQLite не включил журнал WAL")
         connection.execute("PRAGMA foreign_keys=ON").close()

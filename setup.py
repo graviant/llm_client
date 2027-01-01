@@ -14,4 +14,6 @@ class BuildPy(build_py):
             self.copy_file(str(Path("config") / name), str(destination / name))
 
 
+# Набор llm-client[semantic] с NumPy задан в [project.optional-dependencies]
+# pyproject.toml. setuptools читает его и при запуске setup.py; не дублируем версии.
 setup(cmdclass={"build_py": BuildPy})

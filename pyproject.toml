@@ -13,6 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+semantic = ["numpy>=1.24,<3"]
 
 [project.scripts]
 llmc = "llm_client.cli:app"

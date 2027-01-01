@@ -18,6 +18,7 @@ from .catalog import (
 from .context.history import Session
 from .context.summary import DEFAULT_LEVEL, LEVELS, HistorySummary
 from .context.summary_sources import prepare_summary, verify_summary
+from .embeddings import EmbeddingProfile
 from .execution import SessionExecution, StoredSession
 from .file_policy import ContextChanged, FilePolicy
 from .json_import import ImportResult, import_json
@@ -31,11 +32,13 @@ from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
 from .providers.registry import create_provider
 from .providers.retry import describe, guard_dispatch, observe_rate_limits
 from .reports import StatsFilter, StatsReport
-from .settings.profiles import ROOT, ModelProfile, load_profile, config_dir
+from .settings.profiles import ROOT, ModelProfile, load_profile, config_dir, IndexKeyPolicy
 from .storage import UnitOfWork, UnitOfWorkFactory
 from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import SearchPlan, StoredAnswer
 from .usage import UsageComparison, usage_record
+
+from .semantic import SemanticQuery
 
 
 def _file_digest(path: Path) -> str:
@@ -73,6 +76,10 @@ class TaskRequest:
     search_exclude: Sequence[UUID | str] = ()
     history_summary: bool | str = False
     history_summary_level: str | None = None  # strong, medium или light. None означает medium
+    semantic: SemanticQuery | None = field(default=None, repr=False)
+    embedding_profile: str | None = None
+    search_mode: str = "hybrid"
+    search_rerank: bool = False
 
 
 @dataclass
@@ -367,8 +374,24 @@ class LLMClient:
         pinned, excluded = ids(request.search_pin), ids(request.search_exclude)
         if set(pinned) & set(excluded):
             raise InputError("Нельзя одновременно закрепить и исключить фрагмент")
-        if not request.search and (request.search_all_sessions or pinned or excluded or request.search_limit != 20):
+        vector_search = request.semantic is not None or request.embedding_profile is not None
+        if request.semantic is not None:
+            if not isinstance(request.semantic, SemanticQuery) or not isinstance(
+                    request.semantic.profile, EmbeddingProfile):
+                raise InputError("Ожидается подготовленный SemanticQuery.")
+            request.semantic.profile.validate()
+        if not request.search and (request.search_all_sessions or pinned or excluded
+                                   or request.search_limit != 20 or vector_search):
             raise InputError("Настройки поиска требуют --search")
+        if request.embedding_profile is not None:
+            if request.dry_run:
+                raise InputError("Для dry-run передайте подготовленный SemanticQuery без обращения к API.")
+            if request.semantic is not None:
+                raise InputError("Укажите только semantic или embedding_profile.")
+            if not isinstance(request.embedding_profile, str) or not request.embedding_profile.strip():
+                raise InputError("Нужно имя профиля эмбеддингов.")
+        elif request.search_mode != "hybrid" or request.search_rerank is not False:
+            raise InputError("Настройки режима требуют embedding_profile; для semantic задайте их в SemanticQuery.")
         if request.search_all_sessions and not request.include_history:
             raise InputError("Поиск по диалогам требует include_history=True")
         if request.no_files and (request.project is not None or request.files or request.add):
@@ -404,7 +427,14 @@ class LLMClient:
         profile = load_profile(request.model, config_dir(self.base_dir) / 'models.yaml',
                                env_file=self.base_dir / '.env', context=request.context,
                                preset=request.preset)
-        policy = FilePolicy(profile.api_key_env)
+        key_guard = None
+        keys = profile.api_key_env
+        if request.semantic is not None and request.semantic.profile.api_key_env:
+            keys = tuple(name for name in (keys, request.semantic.profile.api_key_env) if name)
+        if getattr(profile, "_has_embedding_profiles", False) or vector_search:
+            key_guard = IndexKeyPolicy(self.base_dir, keys)
+            keys, key_stamp = key_guard.snapshot()
+        policy = FilePolicy(keys)
         if profile.preset is not None:
             policy.check_text(profile.preset, 'имя пресета')
         self._log(f'[profile] {profile.name}, model={profile.model}, context={profile.context}, '
@@ -426,13 +456,33 @@ class LLMClient:
         search_request = None
         if request.search:
             stored = isinstance(session, SessionState)
+            database = self._database if stored and not self._external_uow else None
+            pid = session.info.project_id if stored else None
+            sid = session.info.id if stored and not request.new_session else None
+
+            def load_query():
+                from .search_index import SearchIndex
+                if database is None:
+                    raise InputError("Для семантического поиска требуется диалог SQLite 0006.")
+                try:
+                    with SearchIndex(database, base_dir=self.base_dir, api_key_env=keys) as index:
+                        return index.prepare_semantic(
+                            pid, task, request.embedding_profile, session_id=sid,
+                            mode=request.search_mode, rerank=request.search_rerank,
+                            task_path=path if request.task is None else None,
+                            explicit_request_id=request.request_id is not None)
+                except (OSError, ValueError) as exc:
+                    if isinstance(exc, InputError):
+                        raise
+                    raise InputError("Не удалось подготовить семантический запрос.") from None
+
             search_request = SearchRequest(
-                self._database if stored and not self._external_uow else None,
-                self.base_dir, session.info.project_id if stored else None,
-                session.info.id if stored and not request.new_session else None, task,
+                database, self.base_dir, pid, sid, task,
                 include_files=not request.no_files, include_history=request.include_history,
                 all_sessions=request.search_all_sessions, limit=request.search_limit,
-                pinned=pinned, excluded=excluded, api_key_env=profile.api_key_env,
+                pinned=pinned, excluded=excluded, api_key_env=keys,
+                semantic=request.semantic,
+                query_loader=load_query if request.embedding_profile is not None else None,
             )
         summary = None
         if request.include_history and request.history_summary:
@@ -459,7 +509,10 @@ class LLMClient:
             nonlocal canonical_search
             if search_request is None or canonical_search is None:
                 return True
-            detailed = tuple(hit for hit in data.decision_hits if hit.id in canonical_search.detailed_ids)
+            # Порядок семантической выдачи сверяется с исходным набором,
+            # а не с уже обезличенным планом. Подробности не восстанавливаем.
+            detailed = data.decision_hits if vector_search else tuple(
+                hit for hit in data.decision_hits if hit.id in canonical_search.detailed_ids)
             validation = search_request.validate(data.verification_hits, detailed)
             canonical_search = canonical_search.redact(validation.invalid)
             # Обезличивание монотонно: вернувшийся доступ не возвращает
@@ -530,8 +583,10 @@ class LLMClient:
                             raise ContextChanged("Файл изменён")
                     if not sanitize_search():
                         raise ContextChanged("Поисковые материалы изменились")
+                if key_guard is not None:
+                    key_guard.ensure_current(keys, key_stamp)
                 for message in wire:
-                    FilePolicy(profile.api_key_env).check_text(message["content"], "контекст запроса")
+                    FilePolicy(keys).check_text(message["content"], "контекст запроса")
                 if plan.summary_pairs:
                     verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
                 if check_content:
@@ -546,7 +601,7 @@ class LLMClient:
                 verify_inputs()
                 # Новая политика после всех чтений, в том числе при обычном
                 # отборе пар, отказе генератора и повторной попытке транспорта.
-                final_policy = FilePolicy(profile.api_key_env)
+                final_policy = FilePolicy(keys)
                 for path in inputs:
                     final_policy.require(path)
                 for path, _ in expected_sources:
@@ -557,6 +612,8 @@ class LLMClient:
                         if (before.st_ino != after.st_ino or before.st_dev != after.st_dev
                                 or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
                             raise ContextChanged("Источник изменён во время проверки")
+                if key_guard is not None:
+                    key_guard.ensure_current(keys, key_stamp)
             except (ValueError, OSError, UnicodeError, TypeError, KeyError):
                 final_search()
                 raise ContextChanged("Контекст изменился или недоступен. Постройте план заново.") from None
@@ -773,6 +830,9 @@ class LLMClient:
             search = plan.search
             channel = "FTS5 + имена/связи" if search.fts_available else (
                 "имена/связи" if search.status == "ready" else search.message)
+            if search.version.startswith("selection-3:"):
+                mode = search.version.split(":")[1]
+                channel = mode if mode.startswith("semantic") else f"{mode} + {channel}"
             self._log(f"[search] {channel} | включено {sum(d.included for d in search.decisions)}, "
                       f"исключено {sum(not d.included for d in search.decisions)}")
             if search.status == "ready" and search.message:

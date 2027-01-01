@@ -293,12 +293,27 @@ def index_files(project_id: UUID = typer.Option(...), database: Path = DEFAULT_D
 @app.command("search-index")
 def update_search_index(project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
                         session_id: Optional[UUID] = None, all_sessions: bool = False,
-                        force: bool = False):
+                        force: bool = False, embedding_profile: Optional[str] = None):
     """Обновить координаты поисковых фрагментов без сохранения текста."""
     from llm_client.search_index import SearchIndex
     try:
         with SearchIndex(database) as index:
-            result = index.refresh(project_id, session_id=session_id, all_sessions=all_sessions, force=force)
+            if embedding_profile is not None:
+                from llm_client.embeddings import create_embedding_provider, load_embedding_profile
+                from llm_client.semantic import SQLiteVectorStore
+                from llm_client.settings.profiles import config_dir
+                with index.factory() as db:
+                    SQLiteVectorStore.require_schema(db)
+                profile = load_embedding_profile(embedding_profile, config_dir(index.base_dir) / "models.yaml")
+                provider = create_embedding_provider(profile)
+            active = index._active(project_id, session_id, all_sessions)
+            result = index.refresh(project_id, session_id=active, all_sessions=all_sessions,
+                                   force=force, use_active=False)
+            if embedding_profile is not None:
+                update = index.refresh_embeddings(project_id, provider, session_id=active,
+                                                  all_sessions=all_sessions, use_active=False)
+                typer.echo(f"Вычислено {update.added}, повторно использовано {update.reused}, "
+                           f"без изменений {update.unchanged}")
         typer.echo(f"Добавлено {result.added}, без изменений {result.unchanged}, удалено {result.removed}")
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
@@ -307,13 +322,28 @@ def update_search_index(project_id: UUID = typer.Option(...), database: Path = D
 @app.command("search")
 def search(query: str, project_id: UUID = typer.Option(...), database: Path = DEFAULT_DATABASE,
            session_id: Optional[UUID] = None, all_sessions: bool = False,
-           limit: int = 20, show_text: bool = False):
-    """Локальный поиск отдельно от запроса к модели."""
+           limit: int = 20, show_text: bool = False, embedding_profile: Optional[str] = None,
+           search_mode: str = "hybrid", search_rerank: bool = False):
+    """Поиск без генерации. Только --embedding-profile вызывает векторизацию запроса."""
     from llm_client.search_index import SearchIndex
     try:
         with SearchIndex(database) as index:
-            result = index.search(project_id, query, session_id=session_id, all_sessions=all_sessions, limit=limit)
-        typer.echo("FTS5 + BM25" if result.fts_available else "FTS5 недоступен: имена и связи")
+            options = {}
+            if limit <= 0:
+                raise ValueError("Лимит поиска должен быть положительным.")
+            if embedding_profile is not None:
+                session_id = index._active(project_id, session_id, all_sessions)
+                options["use_active"] = False
+                options["semantic"] = index.prepare_semantic(project_id, query, embedding_profile,
+                    session_id=session_id, mode=search_mode, rerank=search_rerank)
+            elif search_mode != "hybrid" or search_rerank:
+                raise ValueError("Для выбора режима укажите --embedding-profile.")
+            result = index.search(project_id, query, session_id=session_id, all_sessions=all_sessions,
+                                  limit=limit, **options)
+        if embedding_profile is not None:
+            typer.echo(search_mode + (" + rerank" if search_rerank else ""))
+        if search_mode != "semantic":
+            typer.echo("FTS5 + BM25" if result.fts_available else "FTS5 недоступен: имена и связи")
         for hit in result.hits:
             if hit.path is not None:
                 source = f"{hit.path}:{hit.start_line}-{hit.end_line}:{hit.start_column}"

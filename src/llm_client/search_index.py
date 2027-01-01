@@ -537,11 +537,13 @@ class SearchIndex:
                 result.append(now)
         return result
 
-    def refresh(self, project_id, *, session_id=None, all_sessions=False, force=False) -> SearchUpdate:
-        if type(all_sessions) is not bool:
+    def refresh(self, project_id, *, session_id=None, all_sessions=False, force=False,
+                use_active=True) -> SearchUpdate:
+        if type(all_sessions) is not bool or type(use_active) is not bool:
             raise InputError("Явно укажите область истории.")
         names, stamp = self._key_policy.snapshot()
-        session_id = self._active(project_id, session_id, all_sessions)
+        if use_active:
+            session_id = self._active(project_id, session_id, all_sessions)
         # Проверяем область до изменения индекса кода.
         with self.factory() as db:
             pid, sid, _ = self._scope(db, project_id, session_id, names)
@@ -579,10 +581,129 @@ class SearchIndex:
             self._key_policy.ensure_current(names, stamp)
         return SearchUpdate(added, unchanged, removed)
 
+    def _embedding_scope(self, db, pid, sid, all_sessions, names):
+        from .semantic import document
+
+        _, _, root = self._scope(db, pid, sid, names)
+        rows = {(r.file_version_id, r.message_id, r.position): r
+                for r in self._rows(db, pid, sid, all_sessions)}
+        result = {}
+        policy = FilePolicy(names)
+        for chunk in self._collect(db, pid, sid, root, all_sessions, api_key_env=names):
+            row = rows.get(chunk.key)
+            if row is not None and _matches(row, chunk):
+                text = document(chunk)
+                policy.check_text(text, "вход эмбеддинга")
+                result[row.id] = chunk, _hash(text)
+        return root, result
+
+    def refresh_embeddings(self, project_id, provider, *, session_id=None, all_sessions=False, use_active=True):
+        """Только явное обновление. Запросы к модели вне читающей и пишущей транзакций."""
+        from .semantic import EmbeddingUpdate, SQLiteVectorStore, check_profile, document, encode
+
+        if type(all_sessions) is not bool or type(use_active) is not bool:
+            raise InputError("Явно укажите область истории.")
+        profile = provider.profile
+        profile.validate()
+        configured = check_profile(self.base_dir, profile)
+        space = profile.space_id
+        names, stamp = self._key_policy.snapshot()
+        keys = (names,) if isinstance(names, str) else tuple(names)
+        if profile.api_key_env:
+            keys += (profile.api_key_env,)
+        for label in (profile.model, profile.revision):
+            FilePolicy(keys).check_text(label, "метаданные эмбеддинга")
+        if use_active:
+            session_id = self._active(project_id, session_id, all_sessions)
+        store = SQLiteVectorStore()
+        with self.factory() as db:
+            pid, sid, root = self._scope(db, project_id, session_id, names)
+            root, snapshot = self._embedding_scope(db, pid, sid, all_sessions, keys)
+            expected = {uid: value[1] for uid, value in snapshot.items()}
+            current = dict(store.read(db, pid, profile, expected))
+
+        def verify(db):
+            if (provider.profile != profile or profile.space_id != space or
+                    self._embedding_scope(db, pid, sid, all_sessions, keys) != (root, snapshot)):
+                raise InputError("Изменился профиль или источник эмбеддингов. Повторите индексацию.")
+            self._key_policy.ensure_current(names, stamp)
+            check_profile(self.base_dir, profile, required=configured)
+
+        cached = {expected[uid]: blob for uid, blob in current.items()}
+        pending = {key: document(chunk) for chunk, key in snapshot.values() if key not in cached}
+        hashes = list(pending)
+        # Gemini выполняет по одному запросу на документ.
+        size = 1 if profile.provider == "gemini_native" else profile.batch_size
+        for offset in range(0, len(hashes), size):
+            batch = hashes[offset:offset + size]
+            with self.factory() as db:
+                verify(db)
+            texts = [pending[key] for key in batch]
+            for text in texts:
+                FilePolicy(keys).check_text(text, "вход эмбеддинга")
+            check_profile(self.base_dir, profile, required=configured)
+            try:
+                values = provider.embed_documents(texts)
+            except Exception:
+                raise InputError("Не удалось векторизовать документы. Индекс не изменён.") from None
+            if not isinstance(values, (list, tuple)) or len(values) != len(batch):
+                raise InputError("Неверное число эмбеддингов в пакете.")
+            for key, vector in zip(batch, values):
+                cached[key] = encode(vector, profile.dimension)
+
+        updates = [(uid, key, cached[key]) for uid, key in expected.items() if uid not in current]
+        with self.factory.begin() as db:
+            verify(db)
+            store.write(db, profile, updates)
+            if updates:
+                verify(db)
+        return EmbeddingUpdate(len(pending), len(updates) - len(pending), len(current))
+
+    def prepare_semantic(self, project_id, text, embedding_profile, *, session_id=None,
+                         mode="hybrid", rerank=False, task_path=None, explicit_request_id=False):
+        """Единственная явная точка получения вектора запроса по имени профиля."""
+        from .embeddings import create_embedding_provider, load_embedding_profile
+        from .semantic import SQLiteVectorStore, SemanticQuery, check_profile
+        from .settings.profiles import config_dir
+
+        if mode not in ("semantic", "hybrid") or type(rerank) is not bool:
+            raise InputError("Некорректный режим поиска или ранжирования.")
+        if not isinstance(text, str) or not text.strip():
+            raise InputError("Нужен непустой запрос.")
+        names, stamp = self._key_policy.snapshot()
+        with self.factory() as db:
+            self._scope(db, project_id, session_id, names)
+            SQLiteVectorStore.require_schema(db)
+        path = config_dir(self.base_dir) / "models.yaml"
+        profile = load_embedding_profile(embedding_profile, path)
+        if explicit_request_id and not profile.is_local:
+            raise InputError("Для внешнего профиля и UUID запроса заранее подготовьте SemanticQuery.")
+        provider = create_embedding_provider(profile)
+        self._key_policy.ensure_current(names, stamp)
+        FilePolicy(names).check_text(text, "поисковый запрос")
+        FilePolicy(profile.api_key_env).check_text(text, "поисковый запрос")
+        if task_path is not None:
+            try:
+                current = FilePolicy(names).require(task_path)
+                if current.read_text("utf-8-sig").strip() != text or FilePolicy(names).require(task_path) != current:
+                    raise ValueError
+            except (OSError, ValueError):
+                raise InputError("Файл задачи изменился или недоступен.") from None
+        check_profile(self.base_dir, profile, required=True)
+        if provider.profile != profile:
+            raise InputError("Провайдер не соответствует выбранному профилю.")
+        try:
+            vector = provider.embed_query(text)
+        except Exception:
+            raise InputError("Не удалось векторизовать поисковый запрос.") from None
+        self._key_policy.ensure_current(names, stamp)
+        check_profile(self.base_dir, profile, required=True)
+        return SemanticQuery.from_vector(profile, text, vector, mode=mode, rerank=rerank)
+
     def search(self, project_id, query: str, *, session_id=None, all_sessions=False,
                limit=20, include_files=True, include_history=True, assistant_only=False,
                use_active=True, pinned=(), _inspect_ids=(), _require_pins=True,
-               _allowed_paths: frozenset[str] | None = None) -> SearchResult:
+               _allowed_paths: frozenset[str] | None = None, semantic=None) -> SearchResult:
         """Поиск и явные закрепления в одной проверяемой области."""
         if any(type(value) is not bool for value in (all_sessions, include_files, include_history,
                                                        assistant_only, use_active, _require_pins)):
@@ -600,6 +721,16 @@ class SearchIndex:
         if not isinstance(query, str) or not query.strip() or type(limit) is not int or limit <= 0:
             raise InputError("Нужны непустой запрос и положительный лимит поиска.")
         FilePolicy(names).check_text(query, "поисковый запрос")
+        if semantic is not None:
+            from .semantic import SemanticQuery, SQLiteVectorStore, check_profile, combine, document
+            if not isinstance(semantic, SemanticQuery):
+                raise InputError("Ожидается подготовленный SemanticQuery.")
+            semantic.validate(query)
+            configured = check_profile(self.base_dir, semantic.profile)
+            store = SQLiteVectorStore()
+            if semantic.profile.api_key_env:
+                keys = (names,) if isinstance(names, str) else tuple(names)
+                options["api_key_env"] = (*keys, semantic.profile.api_key_env)
         if use_active:
             session_id = self._active(project_id, session_id, all_sessions)
         with self.factory() as db:
@@ -627,8 +758,18 @@ class SearchIndex:
             if _allowed_paths is not None:
                 rank_positions = [i for i, chunk in enumerate(chunks) if chunk.path in _allowed_paths]
                 corpus = [chunks[i] for i in rank_positions]
-            fts_available, scores = _fts(corpus, terms)
-            ranked = _rank(corpus, query, scores)
+            if semantic is not None and semantic.mode == "semantic":
+                fts_available, _ = _fts((), set())
+                ranked = _rank(corpus, query, {}) if semantic.rerank else []
+            else:
+                fts_available, scores = _fts(corpus, terms)
+                ranked = _rank(corpus, query, scores)
+            if semantic is not None:
+                ids = [row_ids[c.key] for c in corpus]
+                expected = {uid: _hash(document(c)) for uid, c in zip(ids, corpus)}
+                with self.factory() as db:
+                    similarities = store.scores(db, pid, semantic, expected)
+                ranked = combine(semantic, ids, similarities, ranked)
             if rank_positions is not None:
                 # После ранжирования возвращаем координаты полного набора
                 # для проверки, закреплений и прежнего отсечения по limit.
@@ -663,6 +804,9 @@ class SearchIndex:
                             continue
                     valid.append(now)
                     valid_ids[now.key] = row.id
+                if semantic is not None and valid == chunks:
+                    if similarities != store.scores(db, pid, semantic, expected):
+                        raise InputError("Векторный индекс изменился. Повторите поиск.")
             same_ids = _allowed_paths is None or all(row_ids.get(key) == uid for key, uid in valid_ids.items())
             if valid == chunks and same_ids:
                 positions = {row_ids[chunk.key]: i for i, chunk in enumerate(valid)}
@@ -689,6 +833,8 @@ class SearchIndex:
                              if _allowed_paths is not None else None)
                 result = SearchResult(tuple(hits), fts_available, known, signature)
                 self._key_policy.ensure_current(names, stamp)
+                if semantic is not None:
+                    check_profile(self.base_dir, semantic.profile, required=configured)
                 return result
             chunks = valid
             if _allowed_paths is not None:

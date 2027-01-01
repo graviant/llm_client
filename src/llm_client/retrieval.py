@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from hashlib import sha256
+import logging
 from pathlib import Path
+from threading import Lock
+from typing import Callable
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,6 +18,21 @@ from .file_policy import FileBlocked, FilePolicy
 from .project_loader import Source, _LINE, read_source
 from .search_index import SearchHit, SearchIndex, SearchUnavailable
 from .storage.entities import SearchDecision, SearchPlan
+
+from .semantic import SemanticQuery
+
+_warning_lock = Lock()
+_warned_fts = False
+
+
+def _warn_no_fts():
+    global _warned_fts
+    with _warning_lock:
+        if _warned_fts:
+            return
+        _warned_fts = True
+    logging.getLogger(__name__).warning(
+        "FTS5 недоступен: лексический поиск ограничен именами, заголовками и связями.")
 
 
 @dataclass(frozen=True)
@@ -39,9 +58,20 @@ class SearchRequest:
     excluded: tuple[UUID, ...] = ()
     api_key_env: str | tuple[str, ...] | None = None
     allowed_paths: frozenset[str] | None = None
+    semantic: SemanticQuery | None = field(default=None, repr=False)
+    query_loader: Callable[[], SemanticQuery] | None = field(default=None, repr=False)
+
+    @cached_property
+    def _query(self):
+        # Первый доступ после оценки обязательного ядра. Все последующие
+        # проверки используют тот же вектор и не обращаются к провайдеру.
+        return self.semantic if self.query_loader is None else self.query_loader()
 
     def _scope_options(self):
-        return {} if self.allowed_paths is None else {"_allowed_paths": self.allowed_paths}
+        options = {} if self.allowed_paths is None else {"_allowed_paths": self.allowed_paths}
+        if self._query is not None:
+            options["semantic"] = self._query
+        return options
 
     def lookup(self) -> tuple[SearchPlan, tuple[SearchHit, ...]]:
         plan, hits, _ = self._lookup()
@@ -59,22 +89,32 @@ class SearchRequest:
                                       assistant_only=True, limit=self.limit, pinned=self.pinned,
                                       **self._scope_options())
                 hits, fts = result.hits, result.fts_available
+                if fts is False and (self._query is None or self._query.mode != "semantic"):
+                    _warn_no_fts()
                 if self.allowed_paths is not None:
                     scope_signature = result.scope_signature
                 if not hits:
                     message = "Нет актуальных кандидатов; при необходимости обновите индекс командой search-index."
         except SearchUnavailable as exc:
+            if self.semantic is not None or self.query_loader is not None:
+                raise InputError("Семантический поиск требует доступной SQLite 0006.") from None
             if self.pinned:
                 raise InputError("Закреплённый фрагмент недоступен: нет поискового индекса.") from None
             status, message = "unavailable", str(exc)
-        return (SearchPlan(status, fts, self.all_sessions, self.include_files,
-                           self.include_history, self.limit, message=message), hits, scope_signature)
+        plan = SearchPlan(status, fts, self.all_sessions, self.include_files,
+                          self.include_history, self.limit, message=message)
+        if self._query is not None:
+            suffix = "+rerank" if self._query.rerank else ""
+            plan = replace(plan, version=f"selection-3:{self._query.mode}{suffix}:{self._query.profile.space_id}")
+        return plan, hits, scope_signature
 
     def validate(self, selected: tuple[SearchHit, ...], detailed: tuple[SearchHit, ...],
                  *, scope_signature: str | None = None) -> SearchValidation:
         """Проверяет причины, доступ и полный снимок узкой области."""
         scoped = self.allowed_paths is not None
-        if not scoped and not selected and not detailed and not self.pinned:
+        if self.query_loader is not None and "_query" not in self.__dict__:
+            return SearchValidation(frozenset(h.id for h in detailed), False)
+        if self._query is None and not scoped and not selected and not detailed and not self.pinned:
             return SearchValidation(frozenset(), True)
         known = tuple(dict.fromkeys(hit.id for hit in detailed))
         if scoped and scope_signature is None:
@@ -101,6 +141,14 @@ class SearchRequest:
         inspected = {hit.id: hit for hit in result.inspected}
         invalid = frozenset(hit.id for hit in detailed if not same(hit, inspected))
         selected_ok = all(same(hit, current) for hit in selected) and all(uid in current for uid in self.pinned)
+        if self._query is not None:
+            original = tuple(uid for uid in known if uid not in self.excluded)
+            latest = tuple(uid for uid in current if uid not in self.excluded)
+            # Удаление исключённого кандидата допускает появление нового
+            # в конце списка. Самого исключённого обезличиваем как прежде.
+            removed = sum(uid in self.excluded and uid not in current for uid in known)
+            if latest[:len(original)] != original or len(latest) > len(original) + removed:
+                selected_ok = False
         if scoped and result.scope_signature != scope_signature:
             selected_ok = False
         return SearchValidation(invalid, selected_ok)

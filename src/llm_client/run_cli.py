@@ -27,6 +27,9 @@ def main(argv: list[str] | None = None, *, client: LLMClient | None = None, prog
                     help='Сжать старую историю, оставив две последние пары: strong (сильно), '
                          'medium (по умолчанию) или light (почти без сокращения)')
     ap.add_argument('--search', action='store_true', help='Явно дополнить контекст локальным поиском SQLite')
+    ap.add_argument('--embedding-profile', help='Явно векторизовать запрос по профилю, только с --search')
+    ap.add_argument('--search-mode', choices=('semantic', 'hybrid'), default='hybrid')
+    ap.add_argument('--search-rerank', action='store_true', help='Дополнительно ранжировать результаты')
     ap.add_argument('--search-all-sessions', action='store_true', help='Искать также в других диалогах проекта')
     ap.add_argument('--search-limit', type=int, default=20, help='Число автоматических кандидатов (1–1000)')
     ap.add_argument('--search-pin', type=UUID, action='append', default=[], help='Закрепить UUID фрагмента; можно повторять')

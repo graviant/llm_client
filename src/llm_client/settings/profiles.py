@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass, field, fields
 from hashlib import sha256
 from pathlib import Path
+from typing import ClassVar
 from urllib.parse import urlsplit
 
 import yaml
@@ -86,6 +87,10 @@ class ModelProfile:
     supported_parameters: tuple[str, ...] | None = None
 
     tariff_tier: str | None = None
+
+    # Сведения о файле, а не параметр генерации: не добавляем ключ в
+    # конструктор, YAML-поля, asdict, сравнение или представление профиля.
+    _has_embedding_profiles: ClassVar[bool] = False
 
     @property
     def prompt_budget(self) -> int:
@@ -185,7 +190,7 @@ def _parse_profiles(text: str | bytes, path: Path) -> dict:
         raise ProfileConfigurationError("Некорректный YAML конфигурации профилей.") from None
     if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
         raise ProfileConfigurationError("В конфигурации ожидается словарь profiles.")
-    for section in ("profiles", "presets"):
+    for section in ("profiles", "presets", "embedding_profiles"):
         values = data.get(section, {})
         if not isinstance(values, dict) or any(
             not isinstance(k, str) or not isinstance(v, dict)
@@ -237,8 +242,9 @@ class IndexKeyPolicy:
             return cached[2]
         keys = [explicit] if isinstance(explicit, str) else list(explicit)
         if raw is not None:
-            profiles = _parse_profiles(raw, path)["profiles"]
-            keys.extend(p.get("api_key_env") for p in profiles.values())
+            data = _parse_profiles(raw, path)
+            for section in ("profiles", "embedding_profiles"):
+                keys.extend(p.get("api_key_env") for p in data.get(section, {}).values())
         if any(k is not None and (not isinstance(k, str) or not k.strip()) for k in keys):
             raise ValueError
         names = tuple(dict.fromkeys(k for k in keys if k is not None))
@@ -342,4 +348,6 @@ def load_profile(name: str | None = None, path: Path = MODELS_YAML, *,
     profile = ModelProfile(name=name, sampling=sampling, capabilities=caps,
                            context=context, preset=preset, **raw)
     profile.validate()
+    if data.get("embedding_profiles"):
+        object.__setattr__(profile, "_has_embedding_profiles", True)
     return profile
