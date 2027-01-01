@@ -69,6 +69,16 @@ class SQLProjectRepository(_Repository):
         rows = self.db.scalars(sa.select(m.Project).order_by(m.Project.name, m.Project.id))
         return [_entity(e.Project, row) for row in rows]
 
+    def current_sources(self, project_id: UUID, *, file_id: UUID | None = None,
+                        after_path: str = "", limit: int = 100) -> list[e.ProjectSource]:
+        file, version = m.ProjectFile, m.FileVersion
+        stmt = sa.select(version.id, file.relative_path, version.sha256).join_from(
+            file, version, version.file_id == file.id).where(
+            file.project_id == project_id, version.is_current, file.relative_path > after_path)
+        if file_id is not None:
+            stmt = stmt.where(version.id == file_id)
+        return [e.ProjectSource(*row) for row in self.db.execute(stmt.order_by(file.relative_path).limit(limit))]
+
     def set_snapshots(self, project_id: UUID, enabled: bool) -> bool:
         stmt = sa.update(m.Project).where(m.Project.id == project_id).values(snapshot_enabled=enabled)
         return self.db.execute(stmt).rowcount == 1
@@ -98,10 +108,40 @@ class SQLSessionRepository(_Repository):
         row = self.db.execute(self._info.where(m.ChatSession.id == session_id)).first()
         return _entity(e.SessionInfo, row) if row else None
 
-    def list_sessions(self, project_id: UUID) -> list[e.SessionInfo]:
+    def list_sessions(self, project_id: UUID, *, after: int = 0,
+                      limit: int | None = None) -> list[e.SessionInfo]:
         stmt = self._info.where(m.ChatSession.project_id == project_id).order_by(
             m.ChatSession.updated_at.desc(), m.ChatSession.id)
+        if after:
+            stmt = stmt.offset(after)
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return [_entity(e.SessionInfo, row) for row in self.db.execute(stmt)]
+
+    def list_messages(self, project_id: UUID, session_id: UUID, *,
+                      after: int, limit: int) -> list[e.Message]:
+        msg, chat = m.Message, m.ChatSession
+        stmt = sa.select(msg).join(chat, chat.id == msg.session_id).where(
+            chat.project_id == project_id, chat.id == session_id,
+            msg.sequence_number > after).order_by(msg.sequence_number).limit(limit)
+        return [_entity(e.Message, row) for row in self.db.scalars(stmt)]
+
+    def rename(self, project_id: UUID, session_id: UUID, title: str, *,
+               expected_revision: int, expected_title: str, now: datetime) -> e.SessionInfo | None:
+        # Ревизия общей истории меняется только при добавлении хода. Поэтому
+        # конкурирующие переименования различаем по ожидаемому заголовку.
+        chat = m.ChatSession
+        stmt = sa.update(chat).where(
+            chat.project_id == project_id, chat.id == session_id,
+            chat.revision == expected_revision, chat.title == expected_title
+        ).values(title=title, updated_at=now).execution_options(synchronize_session=False)
+        changed = self.db.execute(stmt).rowcount
+        info = self.get_info(session_id)
+        if info is None or info.project_id != project_id:
+            return None
+        if changed != 1:
+            raise RevisionConflict("Изменились заголовок или история диалога")
+        return info
 
     def find_import(self, project_id: UUID, import_hash: str) -> e.SessionInfo | None:
         row = self.db.execute(self._info.where(

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from ..reports import StatsFilter, StatsReport
 from .entities import (
-    ContextFragment, Message, PreparedRequest, Project, RequestState,
+    ContextFragment, Message, PreparedRequest, Project, ProjectSource, RequestState,
     RequestStatus, SearchPlan, SelectedFile, SessionInfo, SessionState, StoredAnswer,
 )
 
@@ -21,6 +21,9 @@ class ProjectRepository(Protocol):
 
     def list_projects(self) -> list[Project]: ...
 
+    def current_sources(self, project_id: UUID, *, file_id: UUID | None = None,
+                        after_path: str = "", limit: int = 100) -> list[ProjectSource]: ...
+
     def save(self, project: Project) -> None: ...
 
     def set_snapshots(self, project_id: UUID, enabled: bool) -> bool: ...
@@ -29,7 +32,14 @@ class ProjectRepository(Protocol):
 class SessionRepository(Protocol):
     def get_info(self, session_id: UUID) -> SessionInfo | None: ...
 
-    def list_sessions(self, project_id: UUID) -> list[SessionInfo]: ...
+    def list_sessions(self, project_id: UUID, *, after: int = 0,
+                      limit: int | None = None) -> list[SessionInfo]: ...
+
+    def list_messages(self, project_id: UUID, session_id: UUID, *,
+                      after: int, limit: int) -> list[Message]: ...
+
+    def rename(self, project_id: UUID, session_id: UUID, title: str, *,
+               expected_revision: int, expected_title: str, now: datetime) -> SessionInfo | None: ...
 
     def get(self, project_id: UUID, session_id: UUID) -> SessionState | None: ...
 

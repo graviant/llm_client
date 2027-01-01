@@ -1,1 +1,4 @@
 include config/models.yaml config/pricing.yaml
+include src/llm_client/web/templates/*.html
+include src/llm_client/web/static/*.js src/llm_client/web/static/*.css
+include src/llm_client/web/static/vendor/htmx.min.js src/llm_client/web/static/vendor/htmx.LICENSE

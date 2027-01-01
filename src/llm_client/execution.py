@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from .file_policy import ContextChanged, FilePolicy
+from .file_policy import ContextChanged, FileBlocked, FilePolicy
 from .preparation import RequestData, request_stats
 from .providers.base import ChatResult, RateLimitEvent, Usage
 from .providers.retry import RateLimitExceeded
@@ -200,6 +200,8 @@ class SessionExecution:
             raise
 
         try:
+            if response.finish_reason == "content_filter":
+                raise FileBlocked("Поставщик заблокировал ответ. История не изменена.")
             policy.check_text(response.finish_reason or "", "причина завершения")
             policy.check_text(response.content, "ответ модели")
         except ValueError:

@@ -1,0 +1,38 @@
+<section class="page" id="chain" aria-label="Цепочки" hidden>
+  <h3>Маршрут W05</h3>
+  <p>Пример цепочки из шести шагов. Разверните шаг, чтобы увидеть его входы и получателя.</p>
+  {% for role, profile, source in [
+    ('План', 'A', 'Задача и выбранные файлы'), ('Реализация', 'B', 'План шага 1'),
+    ('Проверка', 'C', 'Кандидат шага 2'), ('Исправления', 'B', 'Кандидат и замечания шагов 2 и 3'),
+    ('Повторная проверка', 'C', 'Кандидат шага 4'), ('Итог', 'A', 'План, кандидат и проверка шагов 1, 4 и 5')
+  ] %}
+  <details class="step" {% if loop.first %}open{% endif %}>
+    <summary><span class="badge">{{ loop.index }}</span>{{ role }}<span class="muted">{{ profile }}</span></summary>
+    <p>Получатель: {{ {'A': 'Локальный · Coder 14B', 'B': 'Внешний · Atlas Pro', 'C': 'Локальный · Check 7B'}[profile] }}.</p>
+    <p>Вход: {{ source }}. {% if not loop.first %}Будущий текст неизвестен.{% endif %}</p>
+  </details>
+  {% endfor %}
+  <p>Разрешения и лимиты не проверялись. Запуска, попыток и расходов нет.</p>
+  <button disabled>Подтвердить маршрут и запустить</button>
+</section>
+<section class="page" id="review" aria-label="Ревью" hidden>
+  <h3>Независимое ревью</h3>
+  <p>Пример кандидата · версия 1</p>
+  <div id="candidate"></div>
+  <label>Критерии проверки
+    <textarea rows="3" autocomplete="off">Проверьте обработку пустой строки и сохранение порядка элементов.</textarea>
+  </label>
+  <dl>
+    <dt>Проверяющий</dt><dd>Локальный · Check 7B</dd>
+    <dt>Исправления</dt><dd>Локальный · Coder 14B, до двух итераций</dd>
+    <dt>Вердикт модели</dt><dd>Кандидат не проверен</dd>
+    <dt>Инструментальные тесты</dt><dd>Не запускались</dd>
+  </dl>
+  <button disabled>Начать ревью</button>
+</section>
+<section class="page" id="stats" aria-label="Статистика" hidden>
+  <h3>Журнал запросов</h3>
+  <p>Синтетический набор для примера отчёта. Не отражает работу моделей и реальные расходы.</p>
+  <div class="filters" id="filters"></div>
+  <div id="records"></div>
+</section>

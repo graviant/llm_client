@@ -24,6 +24,28 @@ workflow = typer.Typer(help="Последовательные сценарии",
 app.add_typer(workflow, name="workflow")
 
 
+@app.command("web")
+def web(port: int = typer.Option(8000, min=1, max=65535, help="Порт на 127.0.0.1."),
+        database: Optional[Path] = typer.Option(None, help="Готовая SQLite. Без неё открывается макет.")):
+    """Открыть локальный веб-интерфейс без обращения к моделям."""
+    from contextlib import nullcontext
+
+    try:
+        import uvicorn
+        from llm_client.web.app import create_app
+    except ImportError:
+        typer.echo('Установите веб-зависимости: python -m pip install "llm-client[web]"', err=True)
+        raise typer.Exit(code=1) from None
+
+    if database is not None and not database.is_file():
+        raise typer.BadParameter("Укажите существующий файл SQLite.", param_hint="--database")
+    context = LLMClient(database=database) if database is not None else nullcontext()
+    with context as client:
+        application = create_app(client, port=port)
+        uvicorn.run(application, host="127.0.0.1", port=port, workers=1, ws="none",
+                    proxy_headers=False, access_log=False, server_header=False)
+
+
 @app.command("run", add_help_option=False,
              context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(ctx: typer.Context):

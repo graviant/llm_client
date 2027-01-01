@@ -32,6 +32,15 @@ class Project:
 
 
 @dataclass(frozen=True)
+class ProjectSource:
+    """Публичный file_id привязан к конкретной версии, не к изменяемому имени."""
+
+    file_id: UUID
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class SelectedFile:
     relative_path: str
     sha256: str | None = None

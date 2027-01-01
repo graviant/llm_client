@@ -8,12 +8,13 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from .catalog import (
-    Catalog, InputError, empty_session, load_selection, open_database, parse_id, save_selection,
-    selection_path,
+    Catalog, InputError, NotFound, ProjectFiles, SourceExcerpt, check_page, empty_session, load_selection, open_database,
+    parse_id, require_session, save_selection, selection_path,
 )
 from .context.history import Session
 from .context.summary import DEFAULT_LEVEL, LEVELS, HistorySummary
@@ -23,22 +24,26 @@ from .execution import SessionExecution, StoredSession
 from .file_policy import ContextChanged, FilePolicy
 from .json_import import ImportResult, import_json
 from .markdown import write_answer
+from .operations import PreparedPlan, intent_fingerprint, matches_preview, prepared_plan
 from .preparation import RequestData, prepare_request, request_stats
 from .retrieval import SearchRequest, current_source
 from .pricing import Tariff, calculate_cost, calculate_cost_details, load_tariff, usage_for_tariff
 from .prompt_catalog import PromptCatalog
 from .project_loader import common_root, file_label, scan_project
-from .providers.base import ChatResult, Provider, RateLimitEvent, Usage
+from .providers.base import ChatResult, Provider, RateLimitEvent, TransportProgress, Usage, chat_with_progress
 from .providers.registry import create_provider
 from .providers.retry import describe, guard_dispatch, observe_rate_limits, limit_dispatch_timeout
 from .reports import StatsFilter, StatsReport
 from .settings.profiles import ROOT, ModelProfile, load_profile, config_dir, IndexKeyPolicy
 from .storage import UnitOfWork, UnitOfWorkFactory
-from .storage.entities import Project, RequestState, RequestStatus, SessionInfo, SessionState
+from .storage.entities import Message, Project, ProjectSource, RequestState, RequestStatus, SessionInfo, SessionState
 from .storage.entities import SearchPlan, StoredAnswer
 from .usage import UsageComparison, usage_record
 
 from .semantic import SemanticQuery
+
+if TYPE_CHECKING:
+    from .code_index import Symbol
 
 
 def _file_digest(path: Path) -> str:
@@ -81,6 +86,15 @@ class TaskRequest:
     search_mode: str = "hybrid"
     search_rerank: bool = False
     workflow_step: bool = False
+    stream: bool = False
+
+
+@dataclass(frozen=True)
+class RequestSnapshot:
+    """Доступные на старых схемах состояние одиночного запроса и сохранённый ответ."""
+
+    state: RequestState
+    answer: str | None = field(repr=False)
 
 
 @dataclass
@@ -116,6 +130,7 @@ class ContextPlan:
     summary_sha256: str | None = None
     summary_level: str | None = None
     profile_fingerprint: str = field(default="", repr=False)
+    stream: bool = False
 
     @property
     def material_file_count(self) -> int:
@@ -211,7 +226,35 @@ class LLMClient:
         return self._catalog().register_project(Path(root), name)
 
     def list_projects(self) -> list[Project]:
+        if self._execution is not None:
+            with self._catalog().factory() as work:
+                require_session(work, self._execution.binding)
+                project = work.projects.get(self._execution.binding.project_id)
+                return [project] if project is not None else []
         return self._catalog().list_projects()
+
+    def _project_files(self, project_id: UUID | str) -> ProjectFiles:
+        pid = parse_id(project_id, "project_id")
+        if self._execution is not None:
+            binding = self._scope(pid, self._execution.binding.session_id)
+            with self._catalog().factory() as work:
+                require_session(work, binding)
+        return ProjectFiles(self._catalog().factory, pid, self.base_dir)
+
+    def list_files(self, project_id: UUID | str, *, after: int = 0, limit: int = 50) -> list[ProjectSource]:
+        """Относительные пути разрешённых и актуальных версий индекса без его обновления."""
+        return self._project_files(project_id).list_files(after=after, limit=limit)
+
+    def read_source(self, project_id: UUID | str, file_id: UUID | str, *,
+                    start_line: int = 1, end_line: int | None = None) -> SourceExcerpt:
+        """Диапазон включительно, без изменения исходных переводов строк."""
+        fid = parse_id(file_id, "file_id")
+        return self._project_files(project_id).read_source(fid, start_line=start_line, end_line=end_line)
+
+    def list_symbols(self, project_id: UUID | str, file_id: UUID | str, *,
+                     after: int = 0, limit: int = 50) -> list[Symbol]:
+        fid = parse_id(file_id, "file_id")
+        return self._project_files(project_id).list_symbols(fid, after=after, limit=limit)
 
     def set_snapshots(self, project_id: UUID | str, enabled: bool) -> Project:
         """Изменить только режим записи новых снимков в указанном проекте."""
@@ -289,10 +332,54 @@ class LLMClient:
             return work.requests.stats(filters)
 
     def create_session(self, project_id: UUID | str, title: str = "Новый диалог") -> SessionInfo:
+        if self._execution is not None:
+            raise InputError("Клиент привязан к существующему диалогу")
         return self._catalog().create_session(parse_id(project_id, "project_id"), title)
 
-    def list_sessions(self, project_id: UUID | str) -> list[SessionInfo]:
-        return self._catalog().list_sessions(parse_id(project_id, "project_id"))
+    def _scope(self, project_id: UUID | str, session_id: UUID | str) -> StoredSession:
+        binding = StoredSession(parse_id(project_id, "project_id"), parse_id(session_id, "session_id"))
+        if self._execution is not None and self._execution.binding != binding:
+            raise NotFound("Диалог не найден в выбранном проекте")
+        return binding
+
+    def list_sessions(self, project_id: UUID | str, *, after: int = 0,
+                      limit: int | None = None) -> list[SessionInfo]:
+        """Смещение в каталоге. Без параметров страницы сохранить прежнюю полную выдачу."""
+        pid = parse_id(project_id, "project_id")
+        if self._execution is not None:
+            check_page(after, 100 if limit is None else limit)
+            binding = self._scope(pid, self._execution.binding.session_id)
+            with self._catalog().factory() as work:
+                info = require_session(work, binding)
+                return [] if after else [info]
+        return self._catalog().list_sessions(pid, after=after, limit=limit)
+
+    def list_messages(self, project_id: UUID | str, session_id: UUID | str, *,
+                      after: int = 0, limit: int = 50) -> list[Message]:
+        """Возвращает сообщения строго после указанного sequence_number."""
+        binding = self._scope(project_id, session_id)
+        return self._catalog().list_messages(binding, after=after, limit=limit)
+
+    def rename_session(self, project_id: UUID | str, session_id: UUID | str, title: str, *,
+                       expected_revision: int, expected_title: str) -> SessionInfo:
+        binding = self._scope(project_id, session_id)
+        return self._catalog().rename_session(binding, title, expected_revision=expected_revision,
+                                              expected_title=expected_title)
+
+    def get_status(self, project_id: UUID | str, session_id: UUID | str, request_id: UUID | str,
+                   *, kind: str = "request") -> RequestSnapshot:
+        """Только чтение БД: без активного выбора CLI, подготовки и обращения к проектным файлам."""
+        if kind != "request":
+            raise InputError("Ожидается одиночный запрос")
+        binding = self._scope(project_id, session_id)
+        rid = parse_id(request_id, "request_id")
+        with self._catalog().factory() as work:
+            require_session(work, binding)
+            state = work.requests.get(rid)
+            if state is None or state.session_id != binding.session_id:
+                raise NotFound("Запрос не найден в выбранном диалоге")
+            answer = work.requests.get_answer(rid) if state.status == RequestStatus.COMPLETED else None
+            return RequestSnapshot(state, answer.content if answer is not None else None)
 
     def import_session(self, source: str | Path, *, project_id: UUID | str,
                        timezone: str | None = None, title: str | None = None,
@@ -356,8 +443,47 @@ class LLMClient:
         """Краткая форма run(TaskRequest(...)). При dry_run=True возвращает план."""
         return self.run(TaskRequest(task=task, **options))
 
+    def intent_fingerprint(self, request: TaskRequest, *, session_revision: int) -> str:
+        """Идентичность ввода для известной ревизии без чтения источников и БД."""
+        self._scope(request.project_id, request.session_id)
+        return intent_fingerprint(request, session_revision)
+
+    def prepare(self, request: TaskRequest) -> PreparedPlan:
+        """Проверить и собрать план для явно указанного диалога, не регистрируя запрос."""
+        if not isinstance(request, TaskRequest):
+            raise InputError("Ожидается TaskRequest")
+        # Даже у frozen-запроса списки путей и закреплений могут меняться извне.
+        request = deepcopy(request)
+        self._scope(request.project_id, request.session_id)
+        if (request.new_session or request.task_file is not None or not isinstance(request.task, str)
+                or not request.task.strip()):
+            raise InputError("Укажите текст задачи и существующий диалог")
+        return self._run(replace(request, dry_run=True), prepare_only=True)
+
+    def verify_plan(self, request: TaskRequest, prepared: PreparedPlan) -> PreparedPlan:
+        """После паузы собрать заново из исходного ввода. Старую проекцию не исполнять."""
+        if not isinstance(prepared, PreparedPlan):
+            raise InputError("Ожидается PreparedPlan")
+        try:
+            current = self.prepare(request)
+            if matches_preview(prepared, current):
+                return current
+        except (ValueError, TypeError, OSError, KeyError):
+            # Не возвращать путь, прежнее содержимое или подробности отозванного источника.
+            pass
+        raise ContextChanged("План изменён или недоступен. Постройте план заново.")
+
     def run(self, request: TaskRequest, *, before_send: Callable[[ContextPlan], float | None] | None = None,
-            send_guard: Callable[[], float | None] | None = None) -> TaskResult | ContextPlan | RequestState:
+            send_guard: Callable[[], float | None] | None = None,
+            observer: Callable[[TransportProgress], None] | None = None) -> TaskResult | ContextPlan | RequestState:
+        return self._run(request, before_send=before_send, send_guard=send_guard, observer=observer)
+
+    def _run(self, request: TaskRequest, *, before_send: Callable[[ContextPlan], float | None] | None = None,
+             send_guard: Callable[[], float | None] | None = None,
+             observer: Callable[[TransportProgress], None] | None = None,
+             prepare_only: bool = False) -> TaskResult | ContextPlan | RequestState | PreparedPlan:
+        if type(request.stream) is not bool:
+            raise InputError("stream должен быть логическим значением")
         if any(type(value) is not bool for value in (request.include_history, request.search, request.search_all_sessions)):
             raise InputError("Флаги истории и поиска должны быть логическими значениями")
         if type(request.history_summary) not in (bool, str):
@@ -402,7 +528,7 @@ class LLMClient:
             raise InputError('Укажите только task или task_file')
         if request.request_id is not None and not isinstance(request.request_id, UUID):
             raise InputError("request_id должен быть UUID")
-        execution = self._resolve_execution(request)
+        execution = self._execution if prepare_only and self._execution else self._resolve_execution(request)
         if execution is None and request.request_id is not None:
             raise InputError("Для UUID запроса требуется привязанный диалог в БД")
         request_id = None
@@ -429,11 +555,16 @@ class LLMClient:
         profile = load_profile(request.model, config_dir(self.base_dir) / 'models.yaml',
                                env_file=self.base_dir / '.env', context=request.context,
                                preset=request.preset)
+        if request.workflow_step or prepare_only:
+            from .context_manager import require_local_tokenizer
+            from .workflow_routing import profile_fingerprint
+            require_local_tokenizer(profile.tokenizer)
+            fingerprint = profile_fingerprint(profile)
         key_guard = None
         keys = profile.api_key_env
         if request.semantic is not None and request.semantic.profile.api_key_env:
             keys = tuple(name for name in (keys, request.semantic.profile.api_key_env) if name)
-        if request.workflow_step or getattr(profile, "_has_embedding_profiles", False) or vector_search:
+        if prepare_only or request.workflow_step or getattr(profile, "_has_embedding_profiles", False) or vector_search:
             key_guard = IndexKeyPolicy(self.base_dir, keys)
             keys, key_stamp = key_guard.snapshot()
         policy = FilePolicy(keys)
@@ -454,7 +585,23 @@ class LLMClient:
             files = None
             self._log('[files] Файлы не читаются и не отправляются')
         else:
+            if prepare_only:
+                # В обычном Python/CLI разрешён явный внешний выбор. Новый контракт
+                # подготовки ограничен проектом, включая унаследованный набор.
+                if any(not isinstance(items, (tuple, list)) for items in (request.files, request.add)):
+                    raise InputError("Передайте списки файлов")
+                paths = list(request.files) if request.files or request.project is not None else list(old_files)
+                if request.project is not None:
+                    paths.append(request.project)
+                for item in (*paths, *request.add):
+                    if not isinstance(item, (str, Path)):
+                        raise InputError("Недопустимый путь")
+                    path = root / item
+                    if ".." in path.parts or not path.is_relative_to(root):
+                        raise InputError("Нельзя выбирать материалы вне проекта")
             files, root = self._select_files(request, list(old_files), root, policy, execution is not None)
+            if prepare_only and any(not path.is_relative_to(root) for path in files):
+                raise InputError("Нельзя выбирать материалы вне проекта")
         search_request = None
         if request.search:
             stored = isinstance(session, SessionState)
@@ -494,15 +641,10 @@ class LLMClient:
             else:
                 # Текст пользователя не доказывает покрытие ни одной пары.
                 summary = HistorySummary(request.history_summary)
-        if request.workflow_step:
-            from .context_manager import require_local_tokenizer
-            from .workflow_routing import profile_fingerprint
-            require_local_tokenizer(profile.tokenizer)
-            fingerprint = profile_fingerprint(profile)
         plan, data = self._build_plan(profile, prompt, task, session, files, policy, root,
                                       old_files, request_id, snapshots, prompt_name, request.include_history,
-                                      search_request, summary)
-        if request.workflow_step:
+                                      search_request, summary, stream=request.stream)
+        if request.workflow_step or prepare_only:
             plan.profile_fingerprint = fingerprint
         if isinstance(session, SessionState):
             plan.project_id = session.info.project_id
@@ -554,7 +696,7 @@ class LLMClient:
             revisions.extend((root / name, digest) for name, digest in summary.source_hashes)
         revisions.extend((root / hit.path, hit.source_sha256) for hit in data.verification_hits if hit.path)
         expected_sources = tuple(dict.fromkeys(revisions))
-        check_content = search_request is not None or request.history_summary is True
+        check_content = prepare_only or search_request is not None or request.history_summary is True
 
         def verify_inputs():
             latest = FilePolicy(profile.api_key_env)
@@ -578,7 +720,7 @@ class LLMClient:
                         stamps[path] = initial.require(path).stat()
                 if plan.summary_pairs:
                     verify_summary(summary, session, execution, root, request.no_files, profile.api_key_env)
-                if search_request is not None or plan.summary_pairs:
+                if prepare_only or search_request is not None or plan.summary_pairs:
                     if execution is not None and not plan.summary_pairs:
                         current_project, current_state, _ = execution.load(None)
                         if Path(current_project.root_path) != root or current_state.info.revision != session.info.revision:
@@ -587,9 +729,10 @@ class LLMClient:
                         actual = {msg.id: msg for msg in current_state.messages if msg.id in expected}
                         if actual != expected:
                             raise ContextChanged("История изменилась")
-                    for path, digest in data.manual_hashes:
-                        if current_source(path, profile.api_key_env).sha256 != digest:
-                            raise ContextChanged("Файл изменён")
+                    if search_request is not None or plan.summary_pairs:
+                        for path, digest in data.manual_hashes:
+                            if current_source(path, profile.api_key_env).sha256 != digest:
+                                raise ContextChanged("Файл изменён")
                     if not sanitize_search():
                         raise ContextChanged("Поисковые материалы изменились")
                 if key_guard is not None:
@@ -640,7 +783,16 @@ class LLMClient:
         self._log_plan(plan)
         if request.dry_run:
             self._log('[dry-run] Запрос в API не отправлялся. Сессия не изменена.')
+            if prepare_only:
+                fresh = load_profile(request.model, config_dir(self.base_dir) / "models.yaml",
+                                     env_file=self.base_dir / ".env", context=request.context,
+                                     preset=request.preset)
+                if (profile_fingerprint(fresh) != fingerprint
+                        or load_tariff(config_dir(self.base_dir) / "pricing.yaml", fresh, policy) != plan.tariff):
+                    raise ContextChanged("Изменились модель или тариф. Постройте план заново.")
             verify_context()
+            if prepare_only:
+                return prepared_plan(request, session.info.revision, plan, data, root, FilePolicy(keys))
             return plan
 
         if before_send is not None:
@@ -680,14 +832,16 @@ class LLMClient:
                             # Адаптер проверит срок, отмену и маршрут после
                             # сборки запроса, непосредственно перед транспортом.
                             with limit_dispatch_timeout(send_guard):
-                                result = provider.chat(messages)
+                                result = chat_with_progress(provider, messages, stream=request.stream,
+                                                            observer=observer)
                         else:
                             # Для подставного или стороннего провайдера без
                             # транспортного хука границей остаётся вход в chat.
                             send_guard()
-                            result = provider.chat(messages)
+                            result = chat_with_progress(provider, messages, stream=request.stream,
+                                                        observer=observer)
                     else:
-                        result = provider.chat(messages)
+                        result = chat_with_progress(provider, messages, stream=request.stream, observer=observer)
                 result.usage = result.usage.for_endpoint(profile.provider, profile.model, profile.base_url)
                 result.usage = usage_for_tariff(result.usage, data.metadata.tariff)
                 return result
@@ -798,14 +952,15 @@ class LLMClient:
                     root: Path | None, old_files: dict[Path, str | None], request_id: UUID | None,
                     snapshots: bool, prompt_name: str, include_history: bool,
                     search_request: SearchRequest | None = None,
-                    history_summary: HistorySummary | None = None) -> tuple[ContextPlan, RequestData]:
+                    history_summary: HistorySummary | None = None, *,
+                    stream: bool = False) -> tuple[ContextPlan, RequestData]:
         history = session.transport_history() if isinstance(session, Session) else session
         tariff = load_tariff(config_dir(self.base_dir) / 'pricing.yaml', profile, policy)
         data = prepare_request(profile=profile, instruction=system_prompt, task=task, tariff=tariff,
                                history=history, files=send, root=root,
                                request_id=request_id, snapshot_enabled=snapshots,
                                policy=policy, log=self._log, prompt_name=prompt_name, include_history=include_history,
-                               search_request=search_request, history_summary=history_summary)
+                               search_request=search_request, history_summary=history_summary, stream=stream)
         send = list(send or ())
         meta = data.metadata
         costs = meta.tokens_by_section
@@ -825,7 +980,7 @@ class LLMClient:
             summary_sha256=meta.history_summary["sha256"] if meta.history_summary else None,
             summary_level=(meta.history_summary["level"]
                            if meta.history_summary and meta.history_summary["covered_messages"] else None),
-            prepared_file_count=len({fragment.relative_path for fragment in data.fragments}),
+            prepared_file_count=len({fragment.relative_path for fragment in data.fragments}), stream=stream,
         )
         return plan, data
 

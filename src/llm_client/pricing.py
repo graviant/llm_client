@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+from decimal import Context, Decimal, ROUND_CEILING, ROUND_HALF_UP, localcontext
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import yaml
@@ -14,6 +15,35 @@ from .file_policy import FilePolicy
 from .providers.base import Usage
 from .settings.profiles import ModelProfile
 from .usage import account_usage
+
+if TYPE_CHECKING:
+    from .application import ContextPlan
+
+
+def plan_upper_bound(plan: ContextPlan) -> tuple[int, int | None]:
+    """Общий предел по полному плану до очистки адреса для отображения."""
+    from .catalog import InputError
+
+    # Оценка токенизатора не является верхней границей. Используем физическое
+    # окно профиля и отдельно резерв ответа, без предположения о скидке кеша.
+    if plan.context_window is None or plan.max_output is None:
+        raise InputError("Неизвестны пределы контекста модели.")
+    tokens = plan.context_window + plan.max_output
+    if not 0 < tokens < 2**63:
+        raise InputError("Предел контекста не представим в SQLite.")
+    t = plan.tariff
+    if t is None or "perplexity" in t.provider.lower() or "perplexity" in plan.base_url.lower():
+        return tokens, None  # дополнительные платежи за поиск не описаны тарифом
+    with localcontext(Context(prec=80, rounding=ROUND_CEILING)):
+        with_regular = max(Decimal(t.input), Decimal(t.cached_input or t.input))
+        if plan.provider == "gemini_native" or t.provider.lower() == "gemini" or "generativelanguage.googleapis.com" in plan.base_url:
+            # Предел видимого вывода не обязательно ограничивает все оплачиваемые рассуждения.
+            # Считаем весь консервативный резерв по максимальной известной ставке.
+            amount = tokens * max(with_regular, Decimal(t.output), Decimal(t.tool_input or "0")) * 1000
+        else:
+            amount = (plan.context_window * with_regular + plan.max_output * Decimal(t.output)) * 1000
+        cost = int(amount.to_integral_value(rounding=ROUND_CEILING))
+    return tokens, cost if cost < 2**63 else None
 
 
 class _RateLoader(yaml.BaseLoader):

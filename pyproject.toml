@@ -12,11 +12,29 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = [
+    "pytest", "httpx>=0.27,<0.29",
+    "httpx2>=2,<3; python_version >= '3.11'",
+]
 semantic = ["numpy>=1.24,<3"]
+web = [
+    "fastapi>=0.116.1,<1", "starlette>=0.44,<2", "pydantic>=2.7,<3",
+    "uvicorn>=0.30,<1", "jinja2>=3.1.6,<4",
+]
 
 [project.scripts]
 llmc = "llm_client.cli:app"
 
+[tool.setuptools]
+# Ресурсы wheel заданы явно ниже; не добавлять каталоги данных из MANIFEST как пакеты.
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["llm_client.web.static*", "llm_client.web.templates*"]
+
+[tool.setuptools.package-data]
+"llm_client.web" = [
+    "templates/*.html", "static/*.js", "static/*.css",
+    "static/vendor/htmx.min.js", "static/vendor/htmx.LICENSE",
+]

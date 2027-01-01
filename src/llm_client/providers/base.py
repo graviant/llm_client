@@ -154,3 +154,52 @@ class Provider(Protocol):
     def chat(self, messages: list[dict],
              on_token: Callable[[str], None] | None = None,
              **overrides) -> ChatResult: ...
+
+
+@dataclass(frozen=True)
+class TransportCapabilities:
+    """Гарантии адаптера в выбранном режиме, а не результат опроса сервера."""
+
+    stream: bool = False
+    stop_reading: bool = False
+    interrupt_connection: bool = False
+    confirm_generation_stopped: bool = False
+    interim_usage: bool = False
+    final_usage: bool = False  # умеет разобрать при наличии, полнота не гарантирована
+    request_stream_usage: bool = False
+
+
+@dataclass(frozen=True)
+class TransportProgress:
+    """Сигнал для наблюдателя ядра. Непроверенные фрагменты не покидают адаптер."""
+
+    status: str = "receiving"
+
+
+def chat_with_progress(provider: Provider, messages: list[dict], *, stream: bool,
+                       observer: Callable[[TransportProgress], None] | None = None) -> ChatResult:
+    """Наблюдение не меняет режим транспорта, не разрешает отправку и не публикует текст."""
+    if type(stream) is not bool:
+        raise ValueError("Режим потока должен быть логическим значением")
+    if not stream:
+        # Оставляем прежний контракт в том числе для сторонних адаптеров.
+        result = provider.chat(messages)
+    else:
+        notified = False
+
+        def on_token(_fragment: str) -> None:
+            nonlocal notified
+            if notified or observer is None:
+                return
+            notified = True
+            try:
+                observer(TransportProgress())
+            except Exception:
+                # Подписчик не владеет исполнением. Не журналируем его данные.
+                return
+
+        result = provider.chat(messages, on_token=on_token)
+    if result.finish_reason == "content_filter":
+        # Блокировка могла прийти после текста, например в последнем событии.
+        return replace(result, content="", reasoning="")
+    return result

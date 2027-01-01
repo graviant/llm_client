@@ -1,0 +1,55 @@
+<details open>
+  <summary>{{ icon('model') }}Модель</summary>
+  <label>Профиль
+    <select id="profile">
+      <option value="local">Локальный · Coder 14B</option>
+      <option value="cloud">Внешний · Atlas Pro</option>
+    </select>
+  </label>
+  <span class="address" id="address"></span>
+</details>
+<details open>
+  <summary>{{ icon('sliders') }}Генерация</summary>
+  <label>Пресет
+    <select id="preset"><option>Точный</option><option>Сбалансированный</option></select>
+  </label>
+  <div class="pair">
+    <label>Температура<input type="number" step="0.1" value="0.2" id="temperature"></label>
+    <label>Резерв<input type="number" value="2048" id="reserve"></label>
+  </div>
+</details>
+<details>
+  <summary>{{ icon('file') }}Инструкция</summary>
+  <label>Системная инструкция
+    <select id="instruction"><option>Помощник по Python</option><option>Ревью кода</option><option>Без инструкции</option></select>
+  </label>
+</details>
+<details open>
+  <summary>{{ icon('folder') }}Контекст</summary>
+  <label>Материалы
+    <select id="context"><option value="manual">Ручной выбор</option><option value="none">Без файлов</option></select>
+  </label>
+  <button id="choose">{{ icon('plus') }}Выбрать файлы</button>
+</details>
+<details>
+  <summary>{{ icon('history') }}История</summary>
+  <label>Использование
+    <select id="memory"><option>Последние пары</option><option>Резюме и пары</option><option>Без истории</option></select>
+  </label>
+</details>
+<details>
+  <summary>{{ icon('search') }}Поиск / RAG</summary>
+  <p>Поиск по тексту примеров. Индекс и эмбеддинги не используются.</p>
+  <button id="find">{{ icon('search') }}Найти фрагмент</button>
+</details>
+<details>
+  <summary>{{ icon('budget') }}Бюджет</summary>
+  <p>Оценка входа, окно и остаток неизвестны. Расчёт стоимости не выполняется.</p>
+</details>
+<details>
+  <summary>{{ icon('send') }}Отправка запросов</summary>
+  <label>Режим подтверждения
+    <select id="confirmation"><option>Упрощённый</option><option>Полный</option><option>Адаптивный</option></select>
+  </label>
+  <p>Выбор только для примера. Отправка выключена во всех режимах.</p>
+</details>
