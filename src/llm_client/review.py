@@ -1,14 +1,14 @@
 """Независимая модельная проверка кандидата; код никогда не исполняется."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import json
 import math
 import re
 from uuid import UUID, uuid4
 
-from .catalog import InputError
+from .catalog import InputError, parse_id
 from .workflow import StepPreview, WorkflowLimits, WorkflowRunner
 from .workflow_reporting import ReportFields, StepOutcome, report_fields
 from .workflow_routing import require_allowed
@@ -82,6 +82,8 @@ class ReviewResult(ReportFields):
     cost_usd_nano: int | None
     error_code: str | None
     steps: tuple[StepOutcome, ...] = ()
+    review_id: UUID | None = None
+    review_revision: int | None = None
 
     @property
     def verified(self):
@@ -153,9 +155,22 @@ class ReviewRunner:
             model=None, context="default", preset=None, max_corrections=1,
             limits=WorkflowLimits(), tool_check: ToolCheck | None = None,
             role_profiles=None, step_profiles=None, allow_external_profiles=(), on_preview=None,
-            _cli_inputs=()) -> ReviewResult:
+            _cli_inputs=(), review_id=None) -> ReviewResult:
         started = self.workflow.clock()
         files = tuple(files)
+        if review_id is not None and not self.workflow.coordinated:
+            raise InputError("Для долговечного ревью требуется схема координации.")
+        if self.workflow.coordinated:
+            from .workflow_coord import Coordinator, _hash, _review_result, start_sync
+            rid = parse_id(review_id, "review_id") if review_id is not None else uuid4()
+            pid = parse_id(project_id, "project_id")
+            intent = _hash([pid, task, criteria, candidate, files, model, context, preset,
+                            max_corrections, limits, tool_check, role_profiles, step_profiles,
+                            allow_external_profiles, _cli_inputs])
+            if review_id is not None and Coordinator(self.workflow.client).replay(
+                    rid, intent, project_id=pid, session_id=None, kind="review") is not None:
+                with self.workflow.factory() as db:
+                    return _review_result(db, rid)
         pid, prepared, previews = self._prepare(
             project_id, task, criteria, candidate, files, model, context, preset, max_corrections,
             limits, tool_check, role_profiles, step_profiles, allow_external_profiles, _cli_inputs)
@@ -164,6 +179,9 @@ class ReviewRunner:
             on_preview(previews)
         routes = prepared["routes"]
         require_allowed(routes)
+        if self.workflow.coordinated:
+            review = dict(max_corrections=max_corrections, tool=asdict(tool_check) if tool_check else None)
+            return start_sync(self.workflow, rid, pid, prepared, started, review, intent)
         runs, steps = [], []
         totals = report_fields(steps, None)
         corrections = 0
@@ -258,3 +276,18 @@ class ReviewRunner:
         return ReviewResult(candidate, model_status, tools, corrections,
                             last.candidate_sha256 if last else None, last, tuple(runs),
                             error_code=error, steps=tuple(steps), **totals)
+
+    def resume(self, review_id, *, command_id, expected_revision, candidate_sha256,
+               retry_unknown=False, attempt_id=None):
+        if not self.workflow.coordinated:
+            raise InputError("Для продолжения ревью требуется схема координации.")
+        from .workflow_coord import resume_sync
+        return resume_sync(self.workflow, parse_id(review_id, "review_id"), "review",
+                           parse_id(command_id, "command_id"), expected_revision,
+                           retry_unknown, attempt_id, candidate_sha256)
+
+    def cancel(self, review_id):
+        if not self.workflow.coordinated:
+            raise InputError("Для отмены ревью требуется схема координации.")
+        from .workflow_coord import cancel_sync
+        return cancel_sync(self.workflow, parse_id(review_id, "review_id"), "review")

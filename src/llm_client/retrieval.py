@@ -231,7 +231,8 @@ class Retrieval:
 
 
 def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Path, Source],
-                      *, snapshot: bool, safety: float) -> Retrieval:
+                      *, snapshot: bool, safety: float,
+                      manual_ranges: dict[Path, tuple[tuple[int, int], ...]] | None = None) -> Retrieval:
     """Повторно проверяет кандидатов при построении плана, не сохраняет текст."""
     from .context_manager import estimate_tokens
 
@@ -242,10 +243,14 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
         plan, hits, scope_signature = request._lookup()
     decisions, materials, sources, eligible = [], [], {}, {}
     cached: dict[Path, Source] = {}
-    manual_hashes = {source.sha256 for source in manual.values()}
-    manual_texts = tuple(_display_text(source.text) for source in manual.values())
+    manual_ranges = manual_ranges or {}
+    restricted = {manual[path].sha256: ranges for path, ranges in manual_ranges.items()}
+    whole = [source for path, source in manual.items() if path not in manual_ranges]
+    manual_hashes = {source.sha256 for source in whole}
+    manual_texts = tuple(_display_text(source.text) for source in whole)
     for hit in hits:
         pinned = hit.id in request.pinned
+        outside_manual = False
         if hit.id in request.excluded:
             eligible[hit.id] = hit
             decisions.append(_decision(hit, reason="excluded"))
@@ -286,7 +291,16 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
                 if (source.sha256 != hit.source_sha256 or source.encoding != hit.encoding or
                         source.text[hit.start_char:hit.end_char] != hit.text):
                     raise FileBlocked("Изменился источник фрагмента.")
-                duplicate_manual = path in manual or (not pinned and (
+                # Ручной выбор ограничивает выдачу даже при поиске по тому же
+                # файлу. Закрепление вне границ нельзя молча считать покрытым.
+                ranges = manual_ranges.get(path) if path in manual else restricted.get(source.sha256)
+                if ranges:
+                    outside_manual = (hit.start_line is None or hit.end_line is None
+                                      or not any(first <= hit.start_line <= hit.end_line <= last
+                                                 for first, last in ranges))
+                    if outside_manual and pinned:
+                        raise InputError("Закрепление выходит за выбранные вручную строки")
+                duplicate_manual = bool(ranges) or path in manual or (not pinned and (
                     source.sha256 in manual_hashes or (hit.start_column == 1 and
                         _covered_by_manual(_display_text(hit.text), manual_texts))))
             material = _render(hit, pinned)
@@ -301,7 +315,8 @@ def prepare_retrieval(request: SearchRequest, root: Path | None, manual: dict[Pa
             continue
         eligible[hit.id] = hit
         if duplicate_manual:
-            decisions.append(_decision(hit, pinned=pinned, reason="duplicate_manual", tokens=tokens))
+            reason = "outside_manual" if outside_manual else "duplicate_manual"
+            decisions.append(_decision(hit, pinned=pinned, reason=reason, tokens=tokens))
             continue
         decisions.append(_decision(hit, pinned=pinned, tokens=tokens))
         materials.append(material)

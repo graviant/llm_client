@@ -45,9 +45,8 @@ window.LlmUI = (() => {
     noticeTimer = setTimeout(() => { $("notice").textContent = ""; }, 2600);
   }
 
-  function modal(id) {
+  function modal(id, trigger = document.activeElement) {
     const dialog = $(id);
-    const trigger = document.activeElement;
     dialog.addEventListener("close", () => {
       if (trigger.isConnected) trigger.focus({preventScroll: true});
       else $("main").focus();
@@ -232,6 +231,7 @@ window.LlmUI = (() => {
       } else item.removeAttribute("aria-current");
     }
     $("chat-tools").hidden = id !== "chat";
+    document.dispatchEvent(new CustomEvent("llmc:view", {detail: id}));
   }
   for (const item of navigation) item.onclick = () => section(item.dataset.view);
   if ($("composer")) {
@@ -247,8 +247,8 @@ window.LlmUI = (() => {
     } catch { notice("Нет доступа к буферу обмена. Выделите текст вручную."); }
   }
 
-  // Для примеров подсвечиваем лексемы, не интерпретируя исходник как HTML.
-  function codeBlock(source, language = "Python") {
+  // Подсвечиваем лексемы, не интерпретируя исходник как HTML.
+  function codeBlock(source, language = "Python", start = 1) {
     const box = el("div", "code-box");
     const head = el("div", "code-head");
     const pre = el("pre");
@@ -265,8 +265,9 @@ window.LlmUI = (() => {
     const pattern = /(#.*|".*?"|'.*?'|\b(?:def|return|import|from|if|else|for|in|not|or|and|class|raise|assert|None|True|False)\b|\b\d+\b|\b\w+(?=\())/g;
     source.split("\n").forEach((text, i) => {
       const line = el("span", "line");
-      line.dataset.line = i + 1;
-      text.split(pattern).forEach((token, j) => {
+      line.dataset.line = i + start;
+      const tokens = text.length > 2048 || i > 2000 ? [text] : text.split(pattern);
+      tokens.forEach((token, j) => {
         if (j % 2 === 0) line.append(token);
         else {
           const cls = token.startsWith("#") ? "muted" : /^['"\d]/.test(token) ? "str"
@@ -293,6 +294,7 @@ window.LlmUI = (() => {
     const actions = el("div", "message-tools");
     actions.append(el("small", "", item.info || ""),
       button("Копировать сообщение", () => copy(item.content), "copy"));
+    if (item.tools) item.tools(actions);
     if (!full) actions.append(button("На всё окно", () => {
       $("full-message").replaceChildren(message(item, true));
       modal("expanded");
@@ -313,5 +315,6 @@ window.LlmUI = (() => {
 
   restore();
   appearance();
+  $("expanded").addEventListener("close", () => $("full-message").replaceChildren());
   return {$, el, button, icon, message, codeBlock, exportMessages, modal, notice, title, tab, section};
 })();

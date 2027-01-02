@@ -1,0 +1,57 @@
+{% call modal('project-create', 'Добавить проект') %}
+  <form id="project-form" autocomplete="off">
+    <fieldset class="project-fields">
+      <div class="project-actions">
+        <button id="pick-folder" type="button">{{ icon('folder') }}Выбрать папку</button>
+        <span id="project-folder" class="muted"></span>
+      </div>
+      <small>Выберите папку в системном окне на компьютере с сервером. Выбор действует 15 минут.</small>
+      <label>Название проекта<input id="project-input" required maxlength="120"></label>
+      <div>
+        <label class="row">Индексировать файлы<input id="project-index-files" type="checkbox" checked></label>
+        <label class="row">Обновить поисковый индекс<input id="project-index-search" type="checkbox" checked></label>
+        <label class="row">Создать первый диалог<input id="project-first-session" type="checkbox" checked></label>
+      </div>
+      <label id="project-session-label">Название диалога
+        <input id="project-session-title" value="Первый диалог" maxlength="512" required>
+      </label>
+      <small>Индексация выполняется локально, без отправки файлов модели. Учитываются правила доступа и .llmignore.</small>
+      <button id="save-project" class="primary wide" disabled>Добавить и открыть</button>
+    </fieldset>
+  </form>
+  <p id="create-status" role="status"></p>
+{% endcall %}
+
+{% call modal('project-manager', 'Управление проектами') %}
+  <fieldset class="project-fields">
+    <label>Все проекты<select id="project-list"></select></label>
+    <div class="project-actions">
+      <button class="primary" id="open-project">Открыть</button>
+      <button id="reload-projects">Обновить список</button>
+    </div>
+    <div id="project-info"></div>
+    <div class="project-actions">
+      <button id="rename-project">{{ icon('edit') }}Переименовать</button>
+      <button id="archive-project">В архив</button>
+    </div>
+    <form id="project-rename" autocomplete="off" hidden>
+      <label>Новое название<input id="project-rename-input" maxlength="120" required></label>
+      <div class="project-actions">
+        <button id="save-project-name" class="primary">Сохранить</button>
+        <button id="cancel-project-name" type="button">Отмена</button>
+      </div>
+    </form>
+    <small>Архив скрывает проект из основного списка только в этом браузере. Папка, диалоги и запись в базе сохраняются. Восстановить проект можно здесь.</small>
+  </fieldset>
+  <p id="manager-status" role="status"></p>
+{% endcall %}
+
+{% call modal('index-project', 'Обновление индекса') %}
+  <fieldset class="project-fields">
+    <strong id="index-project-name"></strong>
+    <p>Повторно проверить файлы проекта и обновить дерево? Учитываются правила доступа и .llmignore. Запросов к модели не будет.</p>
+    <label class="row">Обновить поисковый индекс<input type="checkbox" id="index-search" checked></label>
+    <button class="primary wide" id="start-index">Обновить индекс</button>
+  </fieldset>
+  <p id="index-status" role="status"></p>
+{% endcall %}

@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import UUID, uuid4
@@ -61,6 +61,9 @@ class PreviewTarget:
     plan_fingerprint: str
     upper_cost_usd_nano: int | None
     adaptive_fingerprint: str | None = None
+    # Только для объяснения отличий. Допуск по-прежнему определяется полными
+    # отпечатками, не списком надписей или данными браузера.
+    comparison: tuple[tuple[str, str], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self):
         if not all(isinstance(item, UUID) for item in (

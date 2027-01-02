@@ -216,10 +216,14 @@ class ProjectFiles:
             raise NotFound("Источник недоступен")
         self.guard.ensure_current(self.names, self.stamp)
 
-    def list_files(self, *, after: int, limit: int) -> list[ProjectSource]:
+    def list_files(self, *, after: int, limit: int, after_id: UUID | None = None) -> list[ProjectSource]:
         check_page(after, limit)
         page = []
-        cursor = ""
+        if after_id is not None and after:
+            raise InputError("Нужен один способ продолжения списка")
+        # При последовательной загрузке дерева не перечитывать все предыдущие
+        # страницы. Путь продолжения не приходит от браузера.
+        cursor = self._get(after_id)[0].path if after_id is not None else ""
         while len(page) < limit and (rows := self._current(after_path=cursor)):
             cursor = rows[-1].path
             for item in rows:
@@ -279,8 +283,8 @@ def selection_path(base: Path, database: Path) -> Path:
 def open_database(path: Path):
     """Подключиться к готовой БД. Опечатка в пути не должна создавать пустой файл."""
     from sqlalchemy.exc import SQLAlchemyError
-    from .storage.database import (SUPPORTED_REVISIONS, SEMANTIC_REVISIONS,
-                                   create_session_factory, create_sqlite_engine)
+    from .storage.database import (READABLE_REVISIONS, create_session_factory, create_sqlite_engine,
+                                   schema_revision)
     from .storage.sqlalchemy_uow import create_uow_factory
 
     if not path.is_file():
@@ -288,8 +292,8 @@ def open_database(path: Path):
     engine = create_sqlite_engine(path)
     try:
         with engine.connect() as conn:
-            revision = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        if revision not in (SUPPORTED_REVISIONS | SEMANTIC_REVISIONS):
+            revision = schema_revision(conn)
+        if revision not in READABLE_REVISIONS:
             raise InputError("Версия схемы не поддерживается. Проверьте миграции Alembic")
         return create_uow_factory(create_session_factory(engine)), engine.dispose
     except SQLAlchemyError:

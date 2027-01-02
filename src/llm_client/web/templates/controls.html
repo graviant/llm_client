@@ -1,0 +1,64 @@
+<details open>
+  <summary>{{ icon('model') }}Модель</summary>
+  <label>Профиль<select id="profile"></select></label>
+  <span class="address" id="address"></span>
+  <p id="capabilities"></p>
+  <label class="row">Потоковый режим<input id="stream" type="checkbox" disabled></label>
+</details>
+<details open>
+  <summary>{{ icon('sliders') }}Генерация</summary>
+  <label>Пресет<select id="preset"></select></label>
+  <div class="pair">
+    <label>Температура<input id="temperature" type="number" step="any" placeholder="Профиль" disabled></label>
+    <label>Резерв<input id="reserve" type="number" min="1" placeholder="Профиль" disabled></label>
+  </div>
+</details>
+<details>
+  <summary>{{ icon('file') }}Инструкция</summary>
+  <label>Системная инструкция<select id="instruction"></select></label>
+  <p id="prompt-text"></p>
+</details>
+<details open>
+  <summary>{{ icon('folder') }}Контекст</summary>
+  <label>Размер окна<select id="context"></select></label>
+  <label class="row">Без файлов<input type="checkbox" id="no-files"></label>
+  <p id="files-note" hidden>История может содержать код. Отключите её отдельно, если это важно.</p>
+  <button id="choose">{{ icon('plus') }}Выбрать файлы</button>
+</details>
+<details>
+  <summary>{{ icon('history') }}История</summary>
+  <label>Использование<select id="memory">
+    <option value="pairs">Последние пары</option><option value="summary">Резюме и пары</option><option value="none">Без истории</option>
+  </select></label>
+  <label>Сжатие<select id="summary-level" disabled>
+    <option value="light">Лёгкое</option><option value="medium">Среднее</option><option value="strong">Сильное</option>
+  </select></label>
+</details>
+<details>
+  <summary>{{ icon('search') }}Поиск / RAG</summary>
+  <label class="row">Добавить результаты в запрос<input type="checkbox" id="use-search"></label>
+  <label class="row">Все диалоги проекта<input type="checkbox" id="all-sessions"></label>
+  <label>Лимит результатов<input type="number" id="search-limit" min="1" value="10"></label>
+  <label>Профиль эмбеддингов<select id="embedding"></select></label>
+  <p id="vector-note" hidden></p>
+  <button id="find">{{ icon('search') }}Найти фрагмент</button>
+</details>
+<details>
+  <summary>{{ icon('budget') }}Бюджет</summary>
+  <label>Ограничение, USD<input id="limit" inputmode="decimal" placeholder="Не задано"></label>
+  <p id="budget-note">Оценки появятся после предпросмотра.</p>
+</details>
+<details>
+  <summary>{{ icon('send') }}Отправка запросов</summary>
+  <label>Режим подтверждения<select id="confirmation">
+    <option value="full">Полный</option><option value="simple">Упрощённый</option><option value="adaptive">Адаптивный</option>
+  </select></label>
+  <label>Порог подтверждения, USD<input id="threshold" inputmode="decimal" placeholder="Не задан"></label>
+  <label class="row">Показывать получателя<input id="show-target" type="checkbox" checked></label>
+  <label class="row">Показывать стоимость<input id="show-cost" type="checkbox" checked></label>
+  <label class="row">Предупреждать о новых файлах<input id="warn-files" type="checkbox" checked></label>
+  <button id="save-preferences">Запомнить для этого профиля</button>
+  <p>Выбор режима не выдаёт прав на передачу и расход средств.</p>
+  <button id="save-draft">Сохранить черновик чата</button>
+  <button id="discard-draft">Отказаться от черновика</button>
+</details>

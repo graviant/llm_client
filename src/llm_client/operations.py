@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import json
 from pathlib import Path, PureWindowsPath
+import re
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -12,6 +13,7 @@ from uuid import UUID
 from .catalog import InputError, check_counter, parse_id
 from .file_policy import FilePolicy
 from .pricing import plan_upper_bound
+from .project_loader import normalize_ranges
 
 if TYPE_CHECKING:
     from .application import ContextPlan, TaskRequest
@@ -49,6 +51,35 @@ def _fingerprint(version: str, **payload) -> str:
     return f"{version}:{sha256(raw.encode()).hexdigest()}"
 
 
+def range_specs(request: TaskRequest) -> dict[UUID, tuple[str, tuple[tuple[int, int], ...]]]:
+    """Проверка только входа: доступ к каталогу нужен после проверки повтора UUID."""
+    if type(request.explicit_selection) is not bool:
+        raise InputError("explicit_selection должен быть логическим значением")
+    items = request.file_ranges
+    if not isinstance(items, (list, tuple)) or len(items) > 1000:
+        raise InputError("Нужен список до 1000 диапазонов")
+    if items and (request.no_files or request.project is not None or request.workflow_step):
+        raise InputError("Диапазоны несовместимы с выбранным режимом файлов")
+    grouped = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"file_id", "sha256", "start_line", "end_line"}:
+            raise InputError("Нужны версия, SHA-256 и границы фрагмента")
+        uid = parse_id(item["file_id"], "file_id")
+        digest = item["sha256"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise InputError("Неверный SHA-256 исходника")
+        first, last = item["start_line"], item["end_line"]
+        check_counter(first, "start_line")
+        check_counter(last, "end_line")
+        if not 1 <= first <= last:
+            raise InputError("Неверные границы строк")
+        expected, ranges = grouped.setdefault(uid, (digest, []))
+        if expected != digest:
+            raise InputError("Для одной версии переданы разные SHA-256")
+        ranges.append((first, last))
+    return {uid: (digest, normalize_ranges(ranges)) for uid, (digest, ranges) in grouped.items()}
+
+
 def intent_fingerprint(request: TaskRequest, session_revision: int) -> str:
     """Только вход. Без обращения к текущей конфигурации, выбору CLI, истории и диску."""
     check_counter(session_revision, "session_revision")
@@ -58,6 +89,14 @@ def intent_fingerprint(request: TaskRequest, session_revision: int) -> str:
     values = asdict(request)
     # UUID сопоставляется отдельно; режим просмотра не меняет намерение.
     del values["request_id"], values["dry_run"]
+    specs = range_specs(request)
+    if not request.explicit_selection or request.no_files or request.files or specs or request.project is not None:
+        del values["explicit_selection"]
+    if specs:
+        values["file_ranges"] = [(uid, digest, ranges) for uid, (digest, ranges) in specs.items()]
+    else:
+        # Старые UUID без фрагментов сохраняют прежний отпечаток.
+        del values["file_ranges"]
     values["task"] = request.task.strip()
     for key in ("project_id", "session_id"):
         values[key] = parse_id(values[key], key)
@@ -77,7 +116,8 @@ def intent_fingerprint(request: TaskRequest, session_revision: int) -> str:
 def _adaptive(request: TaskRequest, plan: ContextPlan, data: RequestData, limits) -> str:
     # Новая реплика порождает другой вектор и иную историю. Сравниваем
     # разрешённые каналы и реально отобранные материалы, а не саму реплику.
-    settings = replace(request, task="adaptive", files=(), add=(), project=None, semantic=None)
+    settings = replace(request, task="adaptive", files=(), add=(), file_ranges=(), explicit_selection=False,
+                       project=None, semantic=None)
     semantic = request.semantic
     embedding = (dict(profile=asdict(semantic.profile), mode=semantic.mode, rerank=semantic.rerank)
                  if semantic is not None else None)
@@ -97,7 +137,8 @@ def _adaptive(request: TaskRequest, plan: ContextPlan, data: RequestData, limits
     return _fingerprint("adaptive-v1", settings=intent_fingerprint(settings, 0),
                         profile=plan.profile_fingerprint, instruction=plan.instruction_sha256,
                         instruction_name=plan.prompt_name, parameters=plan.parameters,
-                        files={item.relative_path: item.sha256 for item in data.selected_files or ()},
+                        files={item.relative_path: (item.sha256, item.file_id, item.ranges)
+                               if item.ranges else item.sha256 for item in data.selected_files or ()},
                         embedding=embedding, selected=selected, summary=summary,
                         tariff=asdict(plan.tariff) if plan.tariff else None, limits=limits)
 

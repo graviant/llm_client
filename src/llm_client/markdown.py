@@ -10,8 +10,8 @@ from .storage.entities import StoredAnswer
 from .usage import UsageComparison
 
 
-def write_answer(path: Path, answer: StoredAnswer, *, overwrite: bool = False,
-                 elapsed_seconds: float | None = None) -> Path:
+def render_answer(answer: StoredAnswer, *, elapsed_seconds: float | None = None) -> str:
+    """Сформировать Markdown без создания файла на диске."""
     stats = answer.stats
     usage = stats.usage()
     comparison = UsageComparison.from_usage(answer.estimated_prompt_tokens, usage)
@@ -27,12 +27,17 @@ def write_answer(path: Path, answer: StoredAnswer, *, overwrite: bool = False,
         billing += (f"Тариф: {rate.provider}, {rate.effective_from}, USD за 1 млн токенов. "
                     f"Вход {rate.input}, чтение кеша {rate.cached_input or rate.input}, "
                     f"ответ {rate.output}. Из кеша: {cached}. Источник: {rate.source}\n")
-    text = (f"# Ответ {answer.profile_name}\n\nmodel: {answer.model_name}\n"
+    return (f"# Ответ {answer.profile_name}\n\nmodel: {answer.model_name}\n"
             f"finish_reason: {answer.finish_reason}\n"
             f"usage: {usage}\n"
             f"Токены: {comparison.summary()}\n{billing}"
             f"время: {elapsed}\n"
             f"файлы: {answer.file_count}\n\n---\n\n{answer.content}")
+
+
+def write_answer(path: Path, answer: StoredAnswer, *, overwrite: bool = False,
+                 elapsed_seconds: float | None = None) -> Path:
+    text = render_answer(answer, elapsed_seconds=elapsed_seconds)
     path.parent.mkdir(exist_ok=True)
     tmp = path.with_name(f".{uuid4()}.tmp")
     try:

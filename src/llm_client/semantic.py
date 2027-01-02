@@ -12,6 +12,7 @@ from .catalog import InputError
 from .embeddings import EmbeddingProfile, list_embedding_profiles, load_embedding_profile
 from .file_policy import FilePolicy
 from .settings.profiles import config_dir
+from .storage.database import SEMANTIC_REVISIONS, schema_revision
 from .storage.models import SearchChunk
 from .storage.vector_schema import vectors
 
@@ -117,8 +118,7 @@ class SQLiteVectorStore:
     @staticmethod
     def require_schema(db):
         require_numpy()
-        if not sa.inspect(db.connection()).has_table("chunk_embeddings") or db.scalar(
-                sa.text("SELECT version_num FROM alembic_version")) != "0006":
+        if schema_revision(db) not in SEMANTIC_REVISIONS:
             raise InputError("Для эмбеддингов нужна миграция Alembic -n semantic до 0006.")
 
     def read(self, db, project_id, profile, expected):

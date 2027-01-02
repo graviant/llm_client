@@ -41,8 +41,15 @@ class LocalAccess:
         changes = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
         events = scope["path"].rstrip("/").endswith("/events")
         origins = headers.getlist("origin")
-        if (changes or events or origins) and origins != [self.origin]:
+        if (changes or origins) and origins != [self.origin]:
             return False
+        if events and not origins:
+            # Chromium может не передавать Origin для EventSource на том же
+            # источнике. Метаданные Fetch не задаются сценарием чужой страницы.
+            return (scope["method"] == "GET"
+                    and headers.getlist("sec-fetch-site") == ["same-origin"]
+                    and headers.getlist("sec-fetch-mode") == ["cors"]
+                    and headers.getlist("accept") == ["text/event-stream"])
         if changes:
             tokens = headers.getlist("x-csrf-token")
             return (len(tokens) == 1 and tokens[0].isascii()

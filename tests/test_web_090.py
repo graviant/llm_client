@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from llm_client import cli
-from test_application_090 import history, index_sources, workspace
+from test_application_090 import history, index_sources, rows, workspace
 
 
 pytest.importorskip("fastapi")
@@ -68,7 +68,7 @@ class Page(HTMLParser):
 def test_web01_cli_loopback_only(monkeypatch, tmp_path, port):
     run = Mock()
     monkeypatch.setattr(uvicorn, "run", run)
-    args = ["web"] if port == 8000 else ["web", "--port", str(port)]
+    args = ["web", "--demo"] if port == 8000 else ["web", "--demo", "--port", str(port)]
     runner = CliRunner()
     result = runner.invoke(cli.app, args)
     assert result.exit_code == 0, result.output
@@ -104,12 +104,14 @@ def test_web01_web02_web38_local_resources_and_controls(workspace, demo):
                                                      if a.get("role") == "tabpanel"}
         splitters = [a for _, a in page.tags if a.get("role") == "separator"]
         assert len(splitters) == 2 and all(a["tabindex"] == "0" and a["aria-label"] for a in splitters)
-        assert any(t == "textarea" and a.get("id") == "task" for t, a in page.tags) is demo
+        assert any(t == "textarea" and a.get("id") == "task" for t, a in page.tags)
         resources = {a["href"] if t == "link" else a["src"] for t, a in page.tags
                      if t in ("link", "script", "img", "iframe")}
         assert {"/static/app.css", "/static/app.js", "/static/vendor/htmx.min.js"} <= resources
         assert ("/static/demo.js" in resources) is demo
         assert ("/static/read.js" in resources) is not demo
+        for asset in ("actions.js", "workflows.js", "markdown.js"):
+            assert ("/static/" + asset in resources) is not demo
         for url in resources:
             assert url.startswith("/static/")
             static = http.get(url, follow_redirects=False)
@@ -152,6 +154,14 @@ def test_web29_local_boundary_and_csrf_before_route():
         origin = {"Origin": ORIGIN}
         error(http.get(path + "/events"), 403)
         assert ok(http.get(path + "/events", headers=origin)) == {"ok": True}
+        chromium = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors",
+                    "Accept": "text/event-stream"}
+        assert ok(http.get(path + "/events", headers=chromium)) == {"ok": True}
+        for name in chromium:
+            error(http.get(path + "/events", headers={k: v for k, v in chromium.items() if k != name}), 403)
+        for bad in ({"Origin": "null"}, {"Origin": "http://127.0.0.1:8001"},
+                    {"Sec-Fetch-Mode": "navigate"}, {"Sec-Fetch-Site": "cross-site"}):
+            error(http.get(path + "/events", headers={**chromium, **bad}), 403)
         proof = {"X-CSRF-Token": token}
         for headers in ({}, proof, origin, {**origin, "X-CSRF-Token": other_token},
                         {**proof, "Origin": "http://127.0.0.1:8001"}):
@@ -276,4 +286,38 @@ def test_web06_web29_source_range_and_revocation(workspace):
             revoked = http.get(f"{root}/{route}", params=params)
             error(revoked, 404)
             assert "sample" not in revoked.text and item["sha256"] not in revoked.text
+    w.factory.assert_not_called()
+
+
+def test_web01_missing_default_and_demo_are_explicit(tmp_path, monkeypatch):
+    absent = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "DEFAULT_DATABASE", absent)
+    run = Mock()
+    monkeypatch.setattr(uvicorn, "run", run)
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["web"])
+    assert result.exit_code != 0 and "missing.sqlite3" in result.output and "demo" in result.output
+    assert runner.invoke(cli.app, ["web", "--demo", "--database", str(absent)]).exit_code != 0
+    run.assert_not_called()
+    assert not absent.exists()
+
+
+@pytest.mark.parametrize("workspace", ["0005", "coord_0005", "coord_0006"], indirect=True)
+def test_web01_web31_default_and_explicit_sqlite(workspace, monkeypatch, tmp_path):
+    w = workspace
+    run = Mock()
+    monkeypatch.setattr(uvicorn, "run", run)
+    runner = CliRunner()
+    monkeypatch.setattr(cli, "DEFAULT_DATABASE", w.db)
+    writable = rows(w.db, "SELECT version_num FROM alembic_version")[0][0].startswith("coord_")
+    for args in (["web"], ["web", "--database", str(w.db)]):
+        if len(args) > 1:
+            monkeypatch.setattr(cli, "DEFAULT_DATABASE", tmp_path / "absent.sqlite3")
+        result = runner.invoke(cli.app, args)
+        assert result.exit_code == 0, result.output
+        assert ("Рабочий режим" if writable else "Только чтение") in result.output
+        run.assert_called_once()
+        app = run.call_args.args[0]
+        assert app.state.client._database == w.db and app.state.writable is writable
+        run.reset_mock()
     w.factory.assert_not_called()

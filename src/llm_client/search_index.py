@@ -21,7 +21,7 @@ from .code_index import CodeIndex, Dependency, IndexEntry, Symbol
 from .file_policy import FileBlocked, FilePolicy
 from .project_loader import _LINE, _spans
 from .storage import models as m
-from .storage.database import create_session_factory, create_sqlite_engine
+from .storage.database import SEARCH_REVISIONS, create_session_factory, create_sqlite_engine, schema_revision
 from .settings.profiles import ROOT, IndexKeyPolicy
 
 SPLIT_VERSION = "search-2"
@@ -440,8 +440,9 @@ class SearchIndex:
         self._key_policy.names()
         self.engine = create_sqlite_engine(path)
         try:
-            if not sa.inspect(self.engine).has_table("search_chunks"):
-                raise SearchUnavailable("Для поиска нужна миграция Alembic 0005.")
+            with self.engine.connect() as connection:
+                if schema_revision(connection) not in SEARCH_REVISIONS:
+                    raise SearchUnavailable("Для поиска нужна миграция Alembic 0005.")
         except BaseException:
             self.engine.dispose()
             raise
@@ -658,6 +659,45 @@ class SearchIndex:
             if updates:
                 verify(db)
         return EmbeddingUpdate(len(pending), len(updates) - len(pending), len(current))
+
+    def require_semantic_index(self, project_id, embedding_profile: str, *, session_id=None,
+                               all_sessions=False, include_files=True, include_history=True) -> None:
+        """Проверить явную область и все её векторы до обращения к провайдеру."""
+        from .embeddings import load_embedding_profile
+        from .semantic import SQLiteVectorStore, check_profile, document
+        from .settings.profiles import config_dir
+
+        if (any(type(flag) is not bool for flag in (all_sessions, include_files, include_history))
+                or all_sessions and session_id is not None):
+            raise InputError("Явно укажите одну область поиска.")
+        names, stamp = self._key_policy.snapshot()
+        try:
+            profile = load_embedding_profile(embedding_profile, config_dir(self.base_dir) / "models.yaml")
+        except (OSError, ValueError):
+            raise InputError("Недоступен профиль эмбеддингов.") from None
+        keys = (names,) if isinstance(names, str) else tuple(names)
+        if profile.api_key_env:
+            keys += (profile.api_key_env,)
+        options = dict(include_files=include_files, include_history=include_history, api_key_env=keys)
+        error = "Индекс эмбеддингов пуст или неполон. Обновите его для выбранной области."
+        with self.factory() as db:
+            pid, sid, root = self._scope(db, project_id, session_id, keys)
+            SQLiteVectorStore.require_schema(db)
+            rows = {(r.file_version_id, r.message_id, r.position): r
+                    for r in self._rows(db, pid, sid, all_sessions, **options)}
+            expected = {}
+            policy = FilePolicy(keys)
+            for chunk in self._collect(db, pid, sid, root, all_sessions, **options):
+                row = rows.get(chunk.key)
+                if row is None or not _matches(row, chunk):
+                    raise InputError(error)
+                text = document(chunk)
+                policy.check_text(text, "вход эмбеддинга")
+                expected[row.id] = _hash(text)
+            if not expected or {uid for uid, _ in SQLiteVectorStore().read(db, pid, profile, expected)} != expected.keys():
+                raise InputError(error)
+        self._key_policy.ensure_current(names, stamp)
+        check_profile(self.base_dir, profile, required=True)
 
     def prepare_semantic(self, project_id, text, embedding_profile, *, session_id=None,
                          mode="hybrid", rerank=False, task_path=None, explicit_request_id=False):

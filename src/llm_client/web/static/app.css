@@ -45,6 +45,7 @@ body {
   height: 100vh;
   height: 100dvh;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   color: var(--text);
   background: var(--base);
@@ -125,7 +126,7 @@ nav [aria-current], [aria-selected="true"] { color: var(--accent); border-bottom
 .demo { color: var(--literal); background: color-mix(in srgb, var(--literal) 12%, transparent); }
 .utilities { gap: 4px; }
 .utilities .badge { margin-right: 8px; }
-#workspace { display: flex; position: relative; min-height: 0; }
+#workspace { display: flex; position: relative; min-height: 0; min-width: 0; }
 main, aside, #chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 main, #chat { flex: 1; }
 aside { flex: 0 0 var(--side); font-size: var(--ui); }
@@ -153,6 +154,17 @@ aside { flex: 0 0 var(--side); font-size: var(--ui); }
 .session[aria-current] .icon { color: var(--accent); }
 .file-row { display: flex; align-items: center; }
 .file-row .path { flex: 1; }
+.file-tools { display: grid; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.file-tools .find { margin: 0; }
+.file-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(94px, 100%), 1fr)); gap: 5px; }
+.file-actions button { padding: 5px 3px; font-size: var(--small); overflow-wrap: anywhere; }
+#file-results:empty { display: none; }
+#tree .group-check { flex: none; width: 16px; height: 16px; margin: 0; }
+#tree .folder-name { overflow-wrap: anywhere; min-width: 0; }
+#tree .file-row .path { padding-left: 3px; }
+#selection-count { display: block; padding: 0 6px 5px; overflow-wrap: anywhere; }
+#selection-count[data-warning] { color: var(--literal); }
+#range-start, #range-end { width: 6.5rem; }
 .symbol { padding: 4px 0 4px 24px; color: var(--blue); }
 .scroll details { border-bottom: 1px solid var(--line); padding: 0 16px; }
 summary { min-height: 46px; font-weight: 600; list-style: none; }
@@ -211,6 +223,15 @@ pre code { display: block; width: max-content; min-width: 100%; }
 .receiver { color: var(--muted); font-size: var(--small); flex: 1; }
 .receiver .icon { color: var(--accent); }
 .actions button { flex: none; }
+#stop {
+  background: #bf293b; color: #fff; border-color: transparent; font-weight: 600;
+  min-width: 106px; gap: 9px;
+}
+#stop:hover:not(:disabled) { background: #a51c30; }
+#stop:disabled { cursor: wait; opacity: .8; }
+.stop-square { width: 18px; height: 18px; border-radius: 3px; background: currentColor; }
+/* В полном режиме видимость «Отправить» дополнительно определяет профиль. */
+#stop:not([hidden]) ~ :is(#preview, #send) { display: none; }
 #composer > small { display: block; margin-top: 5px; }
 .page { padding: 24px var(--gutter); height: 100%; overflow-wrap: anywhere; }
 .page > * + *, .dialog-body > * + * { margin-top: 16px; }
@@ -279,7 +300,7 @@ dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   nav button { padding: 0 3px; font-size: 12px; }
   .actions { flex-wrap: wrap; }
   .receiver { flex: 1 0 100%; order: -1; }
-  #preview { margin-left: auto; }
+  #preview, #stop { margin-left: auto; }
   #composer > small, footer { font-size: 12px; }
   footer { flex-wrap: wrap; gap: 3px; padding: 2px 6px; }
   footer span { white-space: normal; }
@@ -294,4 +315,53 @@ dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   #task { height: 44px; max-height: 22vh; }
   #composer { padding-block: 4px; }
   .scroll summary { min-height: 39px; }
+}
+
+/* Рабочие данные могут содержать очень длинные имена, фрагменты и UUID. */
+.scroll, .match, #tree, #operation, #chat-note, .data, #draft-data { overflow-wrap: anywhere; }
+.scroll details > label.row:not(summary) { display: flex; }
+.scroll details > label:not(.row) { color: var(--muted); }
+.scroll details > label.row input { flex: none; }
+#search > button, #search > label, #search-info:not(:empty) { margin-bottom: 10px; }
+#search-info, .match, .symbols-list, #message-results { font-size: var(--small); }
+.match { padding: 10px 0; border-top: 1px solid var(--line); }
+.match p { white-space: pre-wrap; margin-top: 5px; overflow: auto; max-height: 180px; }
+.match small { display: block; }
+#tree > details > summary { font-size: var(--small); min-height: 32px; color: var(--muted); }
+.symbols-list summary { padding-left: 26px; min-height: 28px; color: var(--muted); }
+#pinned .chip span { max-width: 34ch; overflow: hidden; text-overflow: ellipsis; }
+#operation, #chain-status, #review-status {
+  font-size: var(--small); color: var(--muted); max-height: 13vh; overflow: auto; text-align: left; padding: 0 3px;
+}
+#operation button { min-height: 28px; }
+#operation strong { color: var(--literal); margin-left: 8px; }
+#chat-note { max-height: 54px; overflow: auto; }
+#draft:has(#confirm), #detail { width: min(790px, 96vw); }
+#draft .actions { flex-wrap: wrap; justify-content: end; }
+#draft:has(#confirm) .actions {
+  position: sticky; bottom: 0; margin: 18px -12px -12px; padding: 12px;
+  background: var(--panel); border-top: 1px solid var(--edge);
+}
+#draft-data > * + *, #chain-result > * + *, #review-result > * + * { margin-top: 14px; }
+#draft-data > strong { display: block; color: var(--accent); }
+#draft-data .prose { padding: 12px; background: var(--code); border-radius: 6px; }
+.data { display: grid; grid-template-columns: minmax(105px, 34%) minmax(0, 1fr); gap: 7px 15px; }
+.data dt, .data dd { margin: 0; min-width: 0; font-size: var(--ui); }
+.data .data { margin: 0; font-size: var(--small); }
+.warning { color: var(--literal); }
+.markdown > * + * { margin-top: 9px; }
+.markdown :is(ul,ol) { margin-block: 8px; padding-left: 1.5em; }
+.markdown blockquote { border-left: 3px solid var(--accent); padding-left: 1em; margin-inline: 0; color: var(--muted); }
+.markdown h3 { font-size: 1.08rem; }
+.page .actions { flex-wrap: wrap; }
+.page .row select { max-width: 52%; }
+.page .row input { flex: none; }
+.page details .filters { margin-top: 12px; }
+.page details summary { overflow-wrap: anywhere; }
+.page #candidate { font-family: "JetBrains Mono", Consolas, monospace; }
+@media (max-width: 650px) {
+  .data, .data .data { display: block; }
+  .data dt { margin-top: 7px; }
+  .page .filters { grid-template-columns: minmax(0, 1fr); }
+  #draft:has(#confirm) .actions { margin-inline: -6px; padding: 6px; }
 }

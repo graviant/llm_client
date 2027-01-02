@@ -1,0 +1,46 @@
+{% for key, label in [('chain', 'Цепочки'), ('review', 'Ревью')] %}
+<section class="page" id="{{ key }}" aria-label="{{ label }}" hidden>
+  {% if key == 'chain' %}
+  <h3>Запуск цепочки</h3>
+  <label>Сценарий<select id="spec"></select></label>
+  <div id="spec-info"></div>
+  {% else %}
+  <h3>Независимое ревью</h3>
+  <label>Кандидат<textarea id="candidate" rows="6" autocomplete="off" spellcheck="false"></textarea></label>
+  <label>Критерии, по одному на строку<textarea id="criteria" rows="3" autocomplete="off"></textarea></label>
+  <label>Число исправлений<input id="corrections" type="number" min="0" value="1"></label>
+  {% endif %}
+  <label>Задача<textarea id="{{ key }}-task" rows="3" autocomplete="off"></textarea></label>
+  <details>
+    <summary>Маршрут и ограничения</summary>
+    <p class="muted">Основной профиль, файлы и параметры выбраны в панелях чата. Проверьте всех получателей перед запуском.</p>
+    <div id="{{ key }}-routes"></div>
+    <div class="filters">
+      <label>Число запросов<input type="number" id="{{ key }}-requests" min="1"></label>
+      <label>Токены<input type="number" id="{{ key }}-tokens" min="1"></label>
+      <label>Срок, с<input type="number" id="{{ key }}-seconds" min="1"></label>
+      <label>Бюджет, USD<input inputmode="decimal" id="{{ key }}-cost"></label>
+    </div>
+  </details>
+  <div class="actions">
+    <button class="primary" id="{{ key }}-preview">{{ icon('eye') }}Предпросмотр</button>
+    <button id="{{ key }}-stop" disabled>{{ icon('stop') }}Остановить</button>
+    <button id="{{ key }}-discard">Отказаться от черновика</button>
+  </div>
+  <div id="{{ key }}-status" role="status"></div>
+  <div id="{{ key }}-result"></div>
+</section>
+{% endfor %}
+<section class="page" id="stats" aria-label="Статистика" hidden>
+  <h3>Расходы и использование</h3>
+  <p>Отчёт для выбранного проекта. Неизвестные значения не считаются нулевыми.</p>
+  <div class="filters">
+    <label>Диалог<select id="stats-session"></select></label>
+    <label>Профиль<select id="stats-profile"></select></label>
+    <label>Модель<input id="stats-model"></label>
+    <label>С даты<input id="stats-from" type="date"></label>
+    <label>По дату<input id="stats-to" type="date"></label>
+  </div>
+  <button class="primary" id="report">Показать отчёт</button>
+  <div id="records" aria-live="polite"></div>
+</section>

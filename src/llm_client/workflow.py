@@ -1,6 +1,7 @@
 """Последовательное исполнение YAML-сценариев с проверяемым состоянием SQLite."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -24,7 +25,7 @@ from .providers.registry import create_provider
 from .providers.retry import RateLimitExceeded, limit_retries
 from .settings.profiles import ROOT
 from .storage import models as m
-from .storage.database import create_session_factory, create_sqlite_engine
+from .storage.database import create_session_factory, create_sqlite_engine, is_coordinated
 from .storage.entities import RequestStatus
 from .workflow_spec import WorkflowSpec
 from .workflow_reporting import StepOutcome, WorkflowResult, workflow_result
@@ -87,6 +88,12 @@ def _jsonable(obj):
     return json.loads(json.dumps(obj, ensure_ascii=False))
 
 
+def _tariff(plan):
+    if plan.tariff is None:
+        return None
+    return sha256(json.dumps(asdict(plan.tariff), sort_keys=True).encode()).hexdigest()
+
+
 def _read_cli_input(path: Path):
     """Текст и отпечаток получаем из одних байтов, без повторного открытия."""
     checked = FilePolicy().require(path)
@@ -130,6 +137,8 @@ class WorkflowRunner:
         try:
             if not sa.inspect(self.engine).has_table("workflow_runs"):
                 raise InputError("Для цепочек нужна миграция Alembic 0004.")
+            with self.engine.begin() as connection:
+                self.coordinated = is_coordinated(connection)
         except BaseException:
             self.engine.dispose()
             raise
@@ -153,6 +162,14 @@ class WorkflowRunner:
         self.client.close()
         self.write_engine.dispose()
         self.engine.dispose()
+
+    @contextmanager
+    def _write(self):
+        # Первое соединение отдельного писателя может открыться после миграции.
+        with self.write_factory.begin() as db:
+            if is_coordinated(db) != self.coordinated:
+                raise InputError("Схема базы изменилась. Откройте исполнитель заново.")
+            yield db
 
     @staticmethod
     def _project(db, pid):
@@ -268,6 +285,9 @@ class WorkflowRunner:
             if old_hash != plan.instruction_sha256:
                 raise InputError("Инструкция изменилась во время предпросмотра.")
             tokens, cost = _upper(plan)
+            if self.coordinated:
+                definition.setdefault("bounds", {})[step.name] = [tokens, cost]
+                definition.setdefault("tariffs", {})[step.name] = _tariff(plan)
             kinds = ("task", "instruction") + (("files",) if names else ()) + (("inputs",) if step.inputs else ())
             previews.append(StepPreview(step.name, plan.prompt_name, step.inputs, plan.estimated_tokens, tokens, cost,
                                         files=names, data_types=kinds, **route))
@@ -297,6 +317,9 @@ class WorkflowRunner:
         with self.factory() as db:
             old = db.get(m.WorkflowRun, rid)
             if old is not None:
+                if self.coordinated:
+                    from .workflow_coord import require_standalone
+                    require_standalone(db, rid)
                 if old.project_id != pid or old.definition["spec"] != _jsonable(spec.as_mapping()) or (
                     old.definition["task"] != task.strip() or old.definition["requested_files"] != [str(f) for f in files]
                     or old.definition["requested_model"] != model or old.definition["context"] != context
@@ -312,20 +335,27 @@ class WorkflowRunner:
             on_preview(previews)
         return self._start_prepared(rid, pid, definition, started_clock=started)
 
-    def _start_prepared(self, rid, pid, definition, *, started_clock=None):
+    @staticmethod
+    def _register(db, rid, pid, definition, started_clock):
         spec = WorkflowSpec.from_mapping(definition["spec"])
+        session = m.ChatSession(project_id=pid, title=f"Workflow: {spec.name}")
+        db.add(session)
+        db.flush()
+        db.add(m.WorkflowRun(id=rid, project_id=pid, session_id=session.id, definition=definition,
+                             status="READY", cancel_requested=False, started_clock=started_clock))
+        db.flush()
+        for pos, step in enumerate(spec.steps):
+            db.add(m.WorkflowStep(run_id=rid, position=pos, name=step.name, status="READY", inputs=[]))
+        db.flush()
+
+    def _start_prepared(self, rid, pid, definition, *, started_clock=None):
+        if self.coordinated:
+            from .workflow_coord import start_sync
+            return start_sync(self, rid, pid, definition, started_clock)
         try:
-            with self.write_factory.begin() as db:
+            with self._write() as db:
                 self._validate_prepared(definition, self._project(db, pid))
-                session = m.ChatSession(project_id=pid, title=f"Workflow: {spec.name}")
-                db.add(session)
-                db.flush()
-                db.add(m.WorkflowRun(id=rid, project_id=pid, session_id=session.id, definition=definition,
-                                     status="READY", cancel_requested=False,
-                                     started_clock=self.clock() if started_clock is None else started_clock))
-                db.flush()
-                for pos, step in enumerate(WorkflowSpec.from_mapping(definition["spec"]).steps):
-                    db.add(m.WorkflowStep(run_id=rid, position=pos, name=step.name, status="READY", inputs=[]))
+                self._register(db, rid, pid, definition, self.clock() if started_clock is None else started_clock)
         except IntegrityError:
             with self.factory() as db:
                 old = db.get(m.WorkflowRun, rid)
@@ -344,20 +374,33 @@ class WorkflowRunner:
 
     def cancel(self, run_id):
         rid = parse_id(run_id, "run_id")
-        with self.write_factory.begin() as db:
+        if self.coordinated:
+            from .workflow_coord import cancel_sync
+            return cancel_sync(self, rid)
+        with self._write() as db:
             self._run(db, rid)
             db.execute(sa.update(m.WorkflowRun).where(m.WorkflowRun.id == rid, m.WorkflowRun.status != "COMPLETED")
                        .values(cancel_requested=True, status=sa.case((m.WorkflowRun.owner.is_(None), "CANCELLED"),
                                                                     else_=m.WorkflowRun.status)))
         return self.status(rid)
 
-    def resume(self, run_id, *, recover_stopped=False, retry_unknown=False):
+    def resume(self, run_id, *, recover_stopped=False, retry_unknown=False, attempt_id=None,
+               command_id=None, expected_revision=None):
+        if self.coordinated:
+            from .workflow_coord import resume_sync
+            return resume_sync(self, parse_id(run_id, "run_id"), "workflow", command_id,
+                               expected_revision, retry_unknown, attempt_id)
         return self._execute(parse_id(run_id, "run_id"), resume=True,
                              recover_stopped=recover_stopped, retry_unknown=retry_unknown)
 
-    def _claim(self, rid, owner, resume, recover):
-        with self.write_factory.begin() as db:
+    def _claim(self, rid, owner, resume, recover, lease=None):
+        with self._write() as db:
             condition = m.WorkflowRun.id == rid
+            if self.coordinated:
+                from .workflow_coord import check_child
+                check_child(db, lease, rid)
+                condition = sa.and_(condition, m.WorkflowRun.cancel_requested.is_(False))
+                recover = False
             if not recover:
                 condition = sa.and_(condition, m.WorkflowRun.owner.is_(None))
             allowed = ["READY"] if not resume else ["READY", "RUNNING", "FAILED", "CANCELLED", "UNKNOWN", "LIMIT"]
@@ -434,6 +477,10 @@ class WorkflowRunner:
 
     def _validate_sources(self, definition, root, policy, *, messages=()):
         try:
+            if "registered_spec" in definition:
+                spec = WorkflowSpec.load(self.base_dir, definition["registered_spec"])
+                if _jsonable(spec.as_mapping()) != definition["spec"]:
+                    raise WorkflowStop("FAILED", "inputs_changed")
             policy.check_text(json.dumps(definition, ensure_ascii=False), "план цепочки")
             _check_cli_inputs(definition.get("cli_inputs", ()), policy)
             policy.check_text(definition["task"], "задача")
@@ -471,8 +518,54 @@ class WorkflowRunner:
         except WorkflowStop as exc:
             raise InputError(f"План цепочки недействителен: {exc.code}.") from None
 
-    def _guard(self, rid, aid, owner, step, plan):
-        with self.write_factory.begin() as db:
+    @staticmethod
+    def _usage_bound(attempt, stats, actual, upper, coordinated):
+        measured, bound = getattr(attempt, actual), getattr(attempt, upper)
+        minimum = stats.minimum if stats is not None and actual == "actual_tokens" else 0
+        if coordinated and (attempt.error_code or "").startswith("http_429_"):
+            return max(measured or 0, minimum)
+        # Для UNKNOWN с неполным учётом адаптера заполненное поле факта
+        # (включая 0) возможно только после отдельной доверенной сверки.
+        if (coordinated and attempt.status == "UNKNOWN" and measured is not None
+                and stats is not None and not stats.inconsistent and stats.total is None):
+            return max(measured, minimum)
+        if stats is None or stats.inconsistent or stats.total is None or attempt.error_code == "inconsistent_usage":
+            return max(measured or 0, minimum, bound) if bound is not None else None
+        if actual == "actual_tokens":
+            return (max(measured, stats.total) if measured is not None
+                    else max(bound, stats.total) if bound is not None else None)
+        return measured if measured is not None else bound
+
+    @classmethod
+    def _check_budget(cls, db, run_ids, limits, tokens, cost):
+        # При ревью все дети и все поколения используют один исходный лимит.
+        endpoints = {}
+        sent = []
+        for rid in run_ids:
+            definition = cls._run(db, rid).definition
+            endpoints.update({s.id: _route(definition, s.name)["endpoint"] for s in cls._steps(db, rid)})
+            sent.extend(a for a in cls._attempts(db, rid) if a.sent)
+        if limits.max_requests is not None and len(sent) >= limits.max_requests:
+            raise WorkflowStop("LIMIT", "request_limit")
+        # Причина завершения попытки не определяет достоверность статистики.
+        # При повторном запуске читаем неизменяемые данные исходного запроса.
+        accounting = {a.id: cls._accounting(db.get(m.LLMRequest, a.id), endpoints[a.step_id])
+                      for a in sent}
+        coordinated = bool(sent) and is_coordinated(db)
+
+        def used(actual, upper):
+            values = [cls._usage_bound(a, accounting[a.id], actual, upper, coordinated)
+                      for a in sent]
+            return sum(values) if all(v is not None for v in values) else None
+        for maximum, now, prior, code in (
+            (limits.max_tokens, tokens, used("actual_tokens", "upper_tokens"), "token_limit"),
+            (limits.max_cost_usd_nano, cost, used("actual_cost", "upper_cost"), "cost_limit"),
+        ):
+            if maximum is not None and (now is None or prior is None or now + prior > maximum):
+                raise WorkflowStop("LIMIT", code)
+
+    def _guard(self, rid, aid, owner, step, plan, lease=None):
+        with self._write() as db:
             run = self._run(db, rid)
             self._check(run, owner)
             definition = run.definition
@@ -484,35 +577,14 @@ class WorkflowRunner:
                 raise WorkflowStop("FAILED", "inputs_changed")
             limits = WorkflowLimits(**definition["limits"])
             tokens, cost = _upper(plan)
-            sent = [a for a in self._attempts(db, rid) if a.sent]
-            if limits.max_requests is not None and len(sent) >= limits.max_requests:
-                raise WorkflowStop("LIMIT", "request_limit")
-            # Причина завершения попытки не определяет достоверность статистики.
-            # При повторном запуске читаем неизменяемые данные исходного запроса.
-            endpoints = {s.id: _route(definition, s.name)["endpoint"] for s in self._steps(db, rid)}
-            accounting = {a.id: self._accounting(db.get(m.LLMRequest, a.id), endpoints[a.step_id])
-                          for a in sent}
-            def used(actual, upper):
-                values = []
-                for a in sent:
-                    measured, bound = getattr(a, actual), getattr(a, upper)
-                    stats = accounting[a.id]
-                    if (stats is None or stats.inconsistent or stats.total is None
-                            or a.error_code == "inconsistent_usage"):
-                        minimum = stats.minimum if stats is not None and actual == "actual_tokens" else 0
-                        values.append(max(measured or 0, minimum, bound) if bound is not None else None)
-                    elif actual == "actual_tokens":
-                        values.append(max(measured, stats.total) if measured is not None
-                                      else max(bound, stats.total) if bound is not None else None)
-                    else:
-                        values.append(measured if measured is not None else bound)
-                return sum(values) if all(v is not None for v in values) else None
-            for maximum, now, prior, code in (
-                (limits.max_tokens, tokens, used("actual_tokens", "upper_tokens"), "token_limit"),
-                (limits.max_cost_usd_nano, cost, used("actual_cost", "upper_cost"), "cost_limit"),
-            ):
-                if maximum is not None and (now is None or prior is None or now + prior > maximum):
-                    raise WorkflowStop("LIMIT", code)
+            if lease is not None and (definition["bounds"][step.name] != [tokens, cost]
+                                      or definition["tariffs"][step.name] != _tariff(plan)):
+                raise WorkflowStop("FAILED", "tariff_changed")
+            ids = (rid,)
+            if lease is not None:
+                from .workflow_coord import check_child
+                ids = check_child(db, lease, rid)
+            self._check_budget(db, ids, limits, tokens, cost)
             attempt = db.get(m.WorkflowAttempt, aid)
             if attempt.sent or attempt.status != "READY":
                 raise WorkflowStop("UNKNOWN", "duplicate_attempt")
@@ -520,10 +592,10 @@ class WorkflowRunner:
             attempt.upper_tokens, attempt.upper_cost = tokens, cost
             return self._check(run, owner)
 
-    def _send_guard(self, rid, aid, owner, expected, plan):
+    def _send_guard(self, rid, aid, owner, expected, plan, lease=None):
         # Атомарно фиксируем отправку после всех проверок, непосредственно
         # перед вызовом провайдера. С этого момента исход может быть неизвестен.
-        with self.write_factory.begin() as db:
+        with self._write() as db:
             run = self._run(db, rid)
             self._check(run, owner)
             if run.definition != expected:
@@ -541,10 +613,17 @@ class WorkflowRunner:
             self._validate_sources(expected, root, policy, messages=plan.messages)
             remaining = self._check(run, owner)
             attempt.sent = True
+            if lease is not None:
+                from .workflow_coord import check_child
+                check_child(db, lease, rid, runner=self)
+                lease.step_dispatch(db, attempt, _route(expected, step.name))
+                extra = lease.check(db)
+                if extra is not None:
+                    remaining = extra if remaining is None else min(remaining, extra)
             return remaining
 
     def _release(self, rid, owner, status, code=None):
-        with self.write_factory.begin() as db:
+        with self._write() as db:
             run = self._run(db, rid)
             if run.owner == owner:
                 elapsed = self.clock() - run.started_clock
@@ -553,70 +632,85 @@ class WorkflowRunner:
                     run.definition = {**run.definition, "elapsed_ms": elapsed_ms}
                 run.owner, run.status, run.error_code = None, status, code
 
-    def _settle(self, rid, owner, sid, aid, error=None, elapsed_ms=None):
-        with self.write_factory.begin() as db:
+    def _settle(self, rid, owner, sid, aid, error=None, elapsed_ms=None, lease=None):
+        with self._write() as db:
             run = self._run(db, rid)
             self._owner(run, owner)
-            step, attempt = db.get(m.WorkflowStep, sid), db.get(m.WorkflowAttempt, aid)
-            req = db.get(m.LLMRequest, aid)
-            if req is not None and req.session_id != run.session_id:
-                raise WorkflowStop("UNKNOWN", "foreign_request")
-            inconsistent = False
-            if req is not None:
-                if attempt.sent and req.elapsed_ms is None and elapsed_ms is not None:
-                    req.elapsed_ms = elapsed_ms
-                accounting = self._accounting(req, _route(run.definition, step.name)["endpoint"])
-                attempt.actual_tokens = accounting.total
-                inconsistent = accounting.inconsistent
-                attempt.actual_cost = (req.cost_usd_nano if not inconsistent and accounting.total is not None
-                                       and req.cost_usd_nano is not None and req.cost_usd_nano >= 0 else None)
-            if req is not None and req.status == "COMPLETED":
-                attempt.sent = True
-                answer = self._answer(db, run, aid)
-                if answer:
-                    step.result_id = aid
-                limits = run.definition["limits"]
-                if not answer or req.finish_reason != "stop":
-                    code = "incomplete_response"
-                elif inconsistent:
-                    code = "inconsistent_usage"
-                elif (limits["max_tokens"] is not None and attempt.actual_tokens is None or
-                      limits["max_cost_usd_nano"] is not None and attempt.actual_cost is None):
-                    code = "missing_usage"
-                elif ((attempt.actual_tokens is not None and attempt.upper_tokens is not None
-                       and attempt.actual_tokens > attempt.upper_tokens)
-                      or (attempt.actual_cost is not None and attempt.upper_cost is not None
-                          and attempt.actual_cost > attempt.upper_cost)):
-                    code = "usage_exceeds_bound"
-                else:
-                    code = None
-                attempt.status = step.status = "FAILED" if code else "COMPLETED"
-            elif isinstance(error, WorkflowStop) and not attempt.sent:
-                attempt.status = "NOT_SENT"
-                step.status, code = error.status, error.code
-            elif not attempt.sent:
-                # Флаг отправки ставится только после контекстной регистрации
-                # и непосредственно перед обращением к провайдеру.
-                attempt.status = "NOT_SENT"
-                step.status = "FAILED"
-                # Клиент может обнаружить отзыв доступа ещё до _send_guard.
-                if isinstance(error, RequiredBudgetExceeded):
-                    code = "context_limit"
-                else:
-                    code = "inputs_changed" if isinstance(error, ContextChanged) else "preflight_error"
-            elif isinstance(error, RateLimitExceeded) or (
-                isinstance(error, APIStatusError) and error.status_code in {400, 401, 403, 404, 429}
-            ):
-                attempt.status = step.status = "FAILED"
-                code = "provider_rejected"
-            elif req is not None and req.status == "FAILED" and req.error_code in {"context_error", "empty_response", "blocked_response"}:
-                attempt.status = step.status = "FAILED"
-                code = req.error_code
+            status = self._record_result(db, run, sid, aid, error, elapsed_ms)
+            if lease is not None:
+                lease.step_settle(db, db.get(m.WorkflowAttempt, aid))
+            return status
+
+    @classmethod
+    def _record_result(cls, db, run, sid, aid, error=None, elapsed_ms=None):
+        step, attempt = db.get(m.WorkflowStep, sid), db.get(m.WorkflowAttempt, aid)
+        req = db.get(m.LLMRequest, aid)
+        if req is not None and req.session_id != run.session_id:
+            raise WorkflowStop("UNKNOWN", "foreign_request")
+        inconsistent = False
+        if req is not None:
+            if attempt.sent and req.elapsed_ms is None and elapsed_ms is not None:
+                req.elapsed_ms = elapsed_ms
+            accounting = cls._accounting(req, _route(run.definition, step.name)["endpoint"])
+            attempt.actual_tokens = accounting.total
+            inconsistent = accounting.inconsistent
+            attempt.actual_cost = (req.cost_usd_nano if not inconsistent and accounting.total is not None
+                                   and req.cost_usd_nano is not None and req.cost_usd_nano >= 0 else None)
+        if req is not None and req.status == "COMPLETED":
+            attempt.sent = True
+            answer = cls._answer(db, run, aid)
+            if answer:
+                step.result_id = aid
+            limits = run.definition["limits"]
+            if not answer or req.finish_reason != "stop":
+                code = "incomplete_response"
+            elif inconsistent:
+                code = "inconsistent_usage"
+            elif (limits["max_tokens"] is not None and attempt.actual_tokens is None or
+                  limits["max_cost_usd_nano"] is not None and attempt.actual_cost is None):
+                code = "missing_usage"
+            elif ((attempt.actual_tokens is not None and attempt.upper_tokens is not None
+                   and attempt.actual_tokens > attempt.upper_tokens)
+                  or (attempt.actual_cost is not None and attempt.upper_cost is not None
+                      and attempt.actual_cost > attempt.upper_cost)):
+                code = "usage_exceeds_bound"
             else:
-                attempt.status = step.status = "UNKNOWN"
-                code = "outcome_unknown"
-            attempt.error_code = code
-            return step.status, code
+                code = None
+            attempt.status = step.status = "FAILED" if code else "COMPLETED"
+        elif isinstance(error, WorkflowStop) and not attempt.sent:
+            attempt.status = "NOT_SENT"
+            step.status, code = error.status, error.code
+        elif not attempt.sent:
+            # Флаг отправки ставится только после контекстной регистрации
+            # и непосредственно перед обращением к провайдеру.
+            attempt.status = "NOT_SENT"
+            step.status = "FAILED"
+            # Клиент может обнаружить отзыв доступа ещё до _send_guard.
+            if isinstance(error, RequiredBudgetExceeded):
+                code = "context_limit"
+            else:
+                code = "inputs_changed" if isinstance(error, ContextChanged) else "preflight_error"
+        elif isinstance(error, RateLimitExceeded) or (
+            isinstance(error, APIStatusError) and error.status_code in {400, 401, 403, 404, 429}
+        ):
+            attempt.status = step.status = "FAILED"
+            code = "provider_rejected"
+            if "bounds" in run.definition and req and (req.error_code or "").startswith("http_429"):
+                code = req.error_code
+        elif req is not None and req.status == "FAILED" and (
+                req.error_code in {"context_error", "empty_response", "blocked_response"}
+                or (req.error_code or "").startswith("http_429_")):
+            attempt.status = step.status = "FAILED"
+            code = req.error_code
+        else:
+            attempt.status = step.status = "UNKNOWN"
+            code = "outcome_unknown"
+        if "bounds" in run.definition and code and code.startswith("http_429_"):
+            # Запрос физически состоялся, но сервер явно отказал до генерации.
+            attempt.actual_tokens = attempt.actual_tokens or 0
+            attempt.actual_cost = attempt.actual_cost or 0
+        attempt.error_code = code
+        return step.status, code
 
     def _recover_step(self, rid, owner, step_id, retry_unknown):
         with self.factory() as db:
@@ -638,19 +732,25 @@ class WorkflowRunner:
             if state != "COMPLETED":
                 raise WorkflowStop(state, code)
             return True
-        if not sent or status == "PENDING":
+        if not sent or (status == "PENDING" and not self.coordinated):
             if status in {"PENDING", "RUNNING"}:
                 final = self.client.confirm_stopped(aid, RequestStatus.INTERRUPTED,
                                                     project_id=pid, session_id=session)
                 if final.status != RequestStatus.INTERRUPTED:
                     raise WorkflowStop("UNKNOWN", "recovery_conflict")
-            with self.write_factory.begin() as db:
+            with self._write() as db:
                 self._owner(self._run(db, rid), owner)
                 last = db.get(m.WorkflowAttempt, aid)
                 last.status, last.sent, last.error_code = "NOT_SENT", False, "before_send"
             return False
         if sent and status is None:
             raise WorkflowStop("UNKNOWN", "missing_registered_request")
+        if self.coordinated and last.status == "UNKNOWN" and status in ("INTERRUPTED", "FAILED"):
+            # В закрытом поколении уже записан итог, возможна и поздняя сверка
+            # расхода. Новое согласие не должно переписывать прежнюю попытку.
+            if not retry_unknown:
+                raise WorkflowStop("UNKNOWN", "outcome_unknown")
+            return False
         if not retry_unknown or status == "FAILED":
             # До остановки расход мог сохраниться только в LLMRequest.
             # Закрываем старую попытку до расчёта остатка следующей.
@@ -672,15 +772,15 @@ class WorkflowRunner:
             if final.status != RequestStatus.INTERRUPTED:
                 raise WorkflowStop("UNKNOWN", "recovery_conflict")
         # Старый UUID никогда не используется повторно; резерв неизвестного исхода остаётся.
-        with self.write_factory.begin() as db:
+        with self._write() as db:
             self._owner(self._run(db, rid), owner)
             last = db.get(m.WorkflowAttempt, aid)
             last.status, last.error_code = "UNKNOWN", "explicit_retry"
         return False
 
-    def _execute(self, rid, *, resume=False, recover_stopped=False, retry_unknown=False):
+    def _execute(self, rid, *, resume=False, recover_stopped=False, retry_unknown=False, lease=None):
         owner = uuid4()
-        if not self._claim(rid, owner, resume, recover_stopped):
+        if not self._claim(rid, owner, resume, recover_stopped, lease):
             return self.status(rid)
         terminal, code = "UNKNOWN", "interrupted"
         try:
@@ -704,7 +804,7 @@ class WorkflowRunner:
                 if self._recover_step(rid, owner, step_id, retry_unknown):
                     continue
                 aid = uuid4()
-                with self.write_factory.begin() as db:
+                with self._write() as db:
                     run = self._run(db, rid)
                     self._check(run, owner)
                     row = db.get(m.WorkflowStep, step_id)
@@ -713,7 +813,9 @@ class WorkflowRunner:
                     previous = db.scalar(sa.select(m.WorkflowAttempt).where(
                         m.WorkflowAttempt.step_id == step_id, m.WorkflowAttempt.sent.is_(True)
                     ).order_by(m.WorkflowAttempt.position.desc()).limit(1))
-                    if previous is not None and previous.status == "UNKNOWN" and not retry_unknown:
+                    prior = previous.id if previous is not None and previous.status == "UNKNOWN" else None
+                    if prior is not None and (not retry_unknown or
+                            lease is not None and prior != lease.unknown_attempt_id):
                         raise WorkflowStop("UNKNOWN", "outcome_unknown")
                     by_name = {s.name: s for s in self._steps(db, rid)}
                     if any(by_name[n].status != "COMPLETED" for n in step.depends_on):
@@ -727,7 +829,13 @@ class WorkflowRunner:
                     row.status = "RUNNING"
                     ordinal = db.scalar(sa.select(sa.func.count()).select_from(m.WorkflowAttempt)
                                         .where(m.WorkflowAttempt.step_id == step_id))
-                    db.add(m.WorkflowAttempt(id=aid, step_id=step_id, position=ordinal, status="READY", sent=False))
+                    attempt = m.WorkflowAttempt(id=aid, step_id=step_id, position=ordinal, status="READY", sent=False)
+                    db.add(attempt)
+                    if lease is not None:
+                        from .workflow_coord import check_child
+                        check_child(db, lease, rid)
+                        db.flush()
+                        lease.bind_step(db, attempt, prior)
                 error = None
                 dispatched = None
                 plan = None
@@ -735,11 +843,11 @@ class WorkflowRunner:
                 def before_send(prepared):
                     nonlocal plan
                     plan = prepared
-                    return self._guard(rid, aid, owner, step, prepared)
+                    return self._guard(rid, aid, owner, step, prepared, lease)
 
                 def send_guard():
                     nonlocal dispatched
-                    remaining = self._send_guard(rid, aid, owner, definition, plan)
+                    remaining = self._send_guard(rid, aid, owner, definition, plan, lease)
                     dispatched = self.clock()
                     return remaining
 
@@ -753,10 +861,13 @@ class WorkflowRunner:
                                         before_send=before_send, send_guard=send_guard)
                 except Exception as exc:
                     error = exc
+                    if lease is not None and getattr(exc, "code", None) in ("cancelled", "execution_timeout"):
+                        error = (WorkflowStop("CANCELLED", "cancel_requested") if exc.code == "cancelled"
+                                 else WorkflowStop("LIMIT", "execution_timeout"))
                 elapsed = self.clock() - dispatched if dispatched is not None else None
                 elapsed_ms = (round(elapsed * 1000) if elapsed is not None and math.isfinite(elapsed)
                               and 0 <= elapsed < 2**63 / 1000 else None)
-                state, code = self._settle(rid, owner, step_id, aid, error, elapsed_ms)
+                state, code = self._settle(rid, owner, step_id, aid, error, elapsed_ms, lease)
                 if state != "COMPLETED":
                     raise WorkflowStop(state, code)
             terminal, code = "COMPLETED", None

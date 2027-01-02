@@ -26,8 +26,13 @@ app.add_typer(workflow, name="workflow")
 
 @app.command("web")
 def web(port: int = typer.Option(8000, min=1, max=65535, help="Порт на 127.0.0.1."),
-        database: Optional[Path] = typer.Option(None, help="Готовая SQLite. Без неё открывается макет.")):
-    """Открыть локальный веб-интерфейс без обращения к моделям."""
+        workers: int = typer.Option(2, min=1, max=64, help="Потоки исполнения в одном процессе."),
+        waiting: int = typer.Option(10, min=1, max=10000, help="Места ожидания сверх активных операций."),
+        queue_timeout: int = typer.Option(300, min=1, help="Лимит ожидания, с."),
+        execution_timeout: Optional[int] = typer.Option(None, min=1, help="Лимит исполнения, с."),
+        database: Optional[Path] = typer.Option(None, help="Путь к SQLite. По умолчанию data/llm_client.sqlite3."),
+        demo: bool = typer.Option(False, "--demo", help="Показать примеры без открытия SQLite.")):
+    """Открыть локальный веб-интерфейс. База не создаётся и не обновляется автоматически."""
     from contextlib import nullcontext
 
     try:
@@ -37,11 +42,30 @@ def web(port: int = typer.Option(8000, min=1, max=65535, help="Порт на 127
         typer.echo('Установите веб-зависимости: python -m pip install "llm-client[web]"', err=True)
         raise typer.Exit(code=1) from None
 
-    if database is not None and not database.is_file():
-        raise typer.BadParameter("Укажите существующий файл SQLite.", param_hint="--database")
+    if demo and database is not None:
+        raise typer.BadParameter("Выберите либо --demo, либо --database.", param_hint="--demo")
+    if not demo:
+        database = DEFAULT_DATABASE if database is None else database
+        if not database.is_file():
+            raise typer.BadParameter(
+                f"База не найдена: {database}. Подготовьте SQLite по инструкции в docs/DATABASE.md, "
+                "укажите готовую базу через --database или запустите web --demo.",
+                param_hint="--database")
     context = LLMClient(database=database) if database is not None else nullcontext()
     with context as client:
-        application = create_app(client, port=port)
+        try:
+            application = create_app(client, port=port, workers=workers, waiting=waiting,
+                                     queue_timeout=queue_timeout, execution_timeout=execution_timeout)
+        except (OSError, ValueError, RuntimeError):
+            raise typer.BadParameter("Проверьте доступ к SQLite и версию схемы.",
+                                     param_hint="--database") from None
+        if demo:
+            typer.echo("Деморежим: примеры без SQLite и отправки запросов.")
+        elif not application.state.writable:
+            typer.echo("Только чтение. Для создания диалогов и отправки нужна отдельная миграция "
+                       "до coord_0005 или coord_0006. См. docs/DATABASE.md.", err=True)
+        else:
+            typer.echo(f"Рабочий режим. SQLite: {database.resolve()}")
         uvicorn.run(application, host="127.0.0.1", port=port, workers=1, ws="none",
                     proxy_headers=False, access_log=False, server_header=False)
 
@@ -186,6 +210,8 @@ def workflow_cancel(run_id: UUID, database: Path = DEFAULT_DATABASE):
 
 @workflow.command("resume")
 def workflow_resume(run_id: UUID, database: Path = DEFAULT_DATABASE,
+                    attempt_id: Optional[UUID] = typer.Option(None, "--attempt-id",
+                        help="UUID неопределённой попытки для повтора с риском повторной оплаты"),
                     recover_stopped: bool = typer.Option(False, "--recover-stopped",
                         help="Подтверждаю, что прежний исполнитель остановлен"),
                     retry_unknown: bool = typer.Option(False, "--retry-unknown",
@@ -194,7 +220,8 @@ def workflow_resume(run_id: UUID, database: Path = DEFAULT_DATABASE,
     from llm_client.workflow import WorkflowRunner
     try:
         with WorkflowRunner(database) as runner:
-            result = runner.resume(run_id, recover_stopped=recover_stopped, retry_unknown=retry_unknown)
+            result = runner.resume(run_id, recover_stopped=recover_stopped, retry_unknown=retry_unknown,
+                                   **({"attempt_id": attempt_id} if attempt_id is not None else {}))
             _show_workflow(result, require_completed=True)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None

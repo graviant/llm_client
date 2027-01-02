@@ -11,7 +11,7 @@ from uuid import UUID
 from .context.builder import build_messages
 from .context.summary import HistorySummary, validate_summary
 from .context.summary_sources import verify_revisions
-from .file_policy import FilePolicy
+from .file_policy import ContextChanged, FilePolicy
 from .project_loader import common_root, file_label, read_source, render_materials, split_source
 from .pricing import Tariff, calculate_cost_details, usage_for_tariff
 from .usage import usage_record
@@ -98,7 +98,8 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                     overrides: dict | None = None, tariff: Tariff | None = None, log=print,
                     prompt_name: str | None = None, include_history: bool = True,
                     search_request: SearchRequest | None = None,
-                    history_summary: str | HistorySummary | None = None) -> RequestData:
+                    history_summary: str | HistorySummary | None = None,
+                    selected_ranges: dict[Path, SelectedFile] | None = None) -> RequestData:
     """None вместо списка файлов сохраняет выбор сессии. JSON-история не имеет UUID."""
     params = generation_parameters(profile, stream, {} if overrides is None else overrides)
     budget = profile.usable_context - params["max_tokens"]
@@ -137,6 +138,9 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
 
     paths = list(dict.fromkeys(policy.require(path) for path in files or ()))
     root = root.resolve() if root is not None else common_root(paths)
+    selected_ranges = selected_ranges or {}
+    if not selected_ranges.keys() <= set(paths):
+        raise ContextChanged("Путь фрагмента изменился")
     chunks, fragments, selected = [], [], []
     snapshots, manual = {}, {}
     for index, path in enumerate(paths, 1):
@@ -148,14 +152,23 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
         manual[path] = source
         name = file_label(path, root, index)
         policy.check_text(name, "метка файла")
-        if root is not None and path.is_relative_to(root):
+        selection = selected_ranges.get(path)
+        if selection is not None:
+            if (root is None or not path.is_relative_to(root) or name != selection.relative_path
+                    or source.path != path or source.sha256 != selection.sha256
+                    or not selection.ranges or not selection.file_id):
+                raise ContextChanged("Обновите выбор фрагментов")
+            selected.append(selection)
+        elif root is not None and path.is_relative_to(root):
             selected.append(SelectedFile(name, source.sha256))
         else:
             # Метка для модели не используется для повторного открытия файла.
             selected.append(SelectedFile(path.name, source.sha256, str(path.parent)))
         if source.snapshot is not None:
             snapshots.setdefault(source.sha256, source.snapshot)
-        for chunk in split_source(source, name, log=log):
+        parts = (split_source(source, name, log=log, ranges=selection.ranges)
+                 if selection else split_source(source, name, log=log))
+        for chunk in parts:
             chunks.append(chunk)
             text = chunk["text"]
             fragments.append(ContextFragment(
@@ -177,7 +190,8 @@ def prepare_request(*, profile: ModelProfile, instruction: str, task: str,
                            budget=budget, safety=profile.tokenizer_safety,
                            merge_user_messages=profile.capabilities.merge_user_messages)
         retrieval = prepare_retrieval(search_request, root, manual, snapshot=snapshot_enabled,
-                                      safety=profile.tokenizer_safety)
+                                      safety=profile.tokenizer_safety,
+                                      manual_ranges={path: item.ranges for path, item in selected_ranges.items()})
     prepared = build_messages(
         instruction=instruction, history=transport if include_history else [], materials=materials,
         task=task, budget=budget, safety=profile.tokenizer_safety,

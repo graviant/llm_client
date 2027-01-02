@@ -139,10 +139,44 @@ def build_chunks(files: list[Path], max_chars_per_chunk: int = 60_000, *,
                                       max_chars_per_chunk, log=log)]
 
 
-def split_source(source: Source, name: str, limit: int = 60_000, *, log=print) -> Iterator[CodeChunk]:
+def normalize_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    """Включительные координаты. Объединение не добавляет промежуточных строк."""
+    if not isinstance(ranges, (tuple, list)) or len(ranges) > 1000:
+        raise ValueError("Нужно не более 1000 диапазонов строк")
+    for pair in ranges:
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or any(type(number) is not int for number in pair)
+                or not 1 <= pair[0] <= pair[1] < 2**63):
+            raise ValueError("Неверные границы строк")
+    result = []
+    for first, last in sorted(map(tuple, ranges)):
+        if result and first <= result[-1][1] + 1:
+            result[-1] = result[-1][0], max(result[-1][1], last)
+        else:
+            result.append((first, last))
+    return tuple(result)
+
+
+def _range_spans(text: str, limit: int, ranges: tuple[tuple[int, int], ...]):
+    lines = enumerate(_LINE.finditer(text), 1)
+    for first, last in ranges:
+        for number, line in lines:
+            if number == first:
+                offset = line.start()
+            if number == last:
+                for start, end, left, right, column in _spans(text[offset:line.end()], limit):
+                    yield offset + start, offset + end, first + left - 1, first + right - 1, column
+                break
+        else:
+            raise ValueError("Диапазон выходит за границы исходника")
+
+
+def split_source(source: Source, name: str, limit: int = 60_000, *, log=print,
+                 ranges: tuple[tuple[int, int], ...] = ()) -> Iterator[CodeChunk]:
     if limit < 1:
         raise ValueError("Лимит фрагмента должен быть положительным")
-    spans = list(_spans(source.text, limit))
+    ranges = normalize_ranges(ranges)
+    spans = list(_range_spans(source.text, limit, ranges) if ranges else _spans(source.text, limit))
     if len(spans) > 1:
         log(f"[file] {name}: фрагментов {len(spans)}")
     for part, (start, end, first, last, column) in enumerate(spans, 1):

@@ -70,12 +70,18 @@ def history(path):
 def workspace(tmp_path, run_client, config, request):
     """Две независимые области с одинаковыми именами файлов и чужим выбором CLI."""
     revision = getattr(request, "param", "0005")
-    section = "semantic" if revision == "0006" else "alembic"
+    parent = revision.removeprefix("coord_")
+    section = "semantic" if parent == "0006" else "alembic"
     db = tmp_path / "fresh.sqlite3"
     assert not db.exists()
     cfg = Config(str(ROOT / "alembic.ini"), ini_section=section)
     cfg.attributes["database_path"] = db
-    command.upgrade(cfg, revision)
+    command.upgrade(cfg, parent)
+    if revision != parent:
+        section = "coord_semantic" if parent == "0006" else "coord"
+        cfg = Config(str(ROOT / "alembic.ini"), ini_section=section)
+        cfg.attributes.update(database_path=db, maintenance=True)
+        command.upgrade(cfg, revision)
     root = tmp_path / "private-folder"
     other = tmp_path / "other-folder"
     root.mkdir()

@@ -14,10 +14,12 @@ from sqlalchemy.orm import Session
 
 from ..file_policy import FilePolicy
 from ..pricing import Tariff
+from ..project_loader import normalize_ranges
 from ..reports import StatsFilter, StatsReport
 from ..usage import estimated_input
 from . import entities as e
 from . import models as m
+from .database import is_coordinated, reservation_connection
 from .entities import RequestStatus as Status
 from .reporting import query_stats
 
@@ -41,6 +43,27 @@ def normalize_root_key(path: str) -> str:
 
 def _entity(cls, row):
     return cls(**{f.name: getattr(row, f.name) for f in fields(cls)})
+
+
+def _selected_json(item: e.SelectedFile) -> dict:
+    # Для целого файла оставляем прежний JSON без дополнительных полей.
+    data = asdict(item)
+    if item.file_id is None and not item.ranges:
+        del data["ranges"], data["file_id"]
+    elif not item.ranges or not item.file_id or not item.sha256 or item.root_path is not None:
+        raise ValueError("Неполные данные выбранного фрагмента")
+    else:
+        data.update(file_id=str(item.file_id), ranges=normalize_ranges(item.ranges))
+    return data
+
+
+def _selected_file(data: dict) -> e.SelectedFile:
+    if "ranges" in data or "file_id" in data:
+        if (not data.get("ranges") or not isinstance(data.get("file_id"), str)
+                or not data.get("sha256") or data.get("root_path") is not None):
+            raise ValueError("Неполные данные выбранного фрагмента")
+        data = dict(data, file_id=UUID(data["file_id"]), ranges=normalize_ranges(data["ranges"]))
+    return e.SelectedFile(**data)
 
 
 class _Repository:
@@ -82,6 +105,20 @@ class SQLProjectRepository(_Repository):
     def set_snapshots(self, project_id: UUID, enabled: bool) -> bool:
         stmt = sa.update(m.Project).where(m.Project.id == project_id).values(snapshot_enabled=enabled)
         return self.db.execute(stmt).rowcount == 1
+
+    def rename(self, project_id: UUID, name: str) -> bool:
+        stmt = sa.update(m.Project).where(m.Project.id == project_id).values(name=name)
+        return self.db.execute(stmt).rowcount == 1
+
+    def summary(self, project_id: UUID) -> tuple[int, int, datetime | None]:
+        """Число диалогов, текущих версий и дата последней такой версии."""
+        file, version = m.ProjectFile, m.FileVersion
+        sessions = sa.select(sa.func.count()).select_from(m.ChatSession).where(
+            m.ChatSession.project_id == project_id).scalar_subquery()
+        stmt = sa.select(sessions, sa.func.count(version.id), sa.func.max(version.created_at)).join_from(
+            file, version, version.file_id == file.id).where(file.project_id == project_id, version.is_current)
+        count, files, latest = self.db.execute(stmt).one()
+        return count, files, latest
 
     def save(self, project: e.Project) -> None:
         data = asdict(project)
@@ -156,7 +193,7 @@ class SQLSessionRepository(_Repository):
         history = self.db.scalars(sa.select(m.Message).where(
             m.Message.session_id == session_id).order_by(m.Message.sequence_number))
         return e.SessionState(_entity(e.SessionInfo, row),
-                              tuple(e.SelectedFile(**item) for item in row.selected_files),
+                              tuple(_selected_file(item) for item in row.selected_files),
                               tuple(_entity(e.Message, item) for item in history))
 
     def check_import_schema(self) -> None:
@@ -179,7 +216,7 @@ class SQLSessionRepository(_Repository):
             raise ValueError("Для новой сессии допустимы только полные импортированные пары")
         for i in range(0, len(messages), 2):
             _validate_pair(messages[i], messages[i + 1], i + 1)
-        return dict(**asdict(session.info), selected_files=[asdict(item) for item in session.selected_files])
+        return dict(**asdict(session.info), selected_files=[_selected_json(item) for item in session.selected_files])
 
     def create(self, session: e.SessionState) -> None:
         self.db.add(m.ChatSession(**self._new_values(session)))
@@ -217,7 +254,7 @@ class SQLSessionRepository(_Repository):
             m.LLMRequest.status == status.value).exists()
         changes = dict(updated_at=answer.created_at, revision=expected_revision + 1)
         if selected_files is not None:
-            changes["selected_files"] = [asdict(item) for item in selected_files]
+            changes["selected_files"] = [_selected_json(item) for item in selected_files]
         last = sa.select(sa.func.coalesce(sa.func.max(m.Message.sequence_number), 0)).where(
             m.Message.session_id == session_id).scalar_subquery()
         stmt = sa.update(m.ChatSession).where(
@@ -311,6 +348,9 @@ class SQLRequestRepository(_Repository):
         return metadata
 
     def reserve(self, request: e.PreparedRequest, created_at: datetime) -> tuple[e.RequestState, bool]:
+        if is_coordinated(reservation_connection(self.db)):
+            from ..coordination import check_reservation
+            check_reservation(self.db, request)
         _check_parameters(request.parameters)
         metadata = asdict(request.plan_metadata)
         # Подробности исторических источников публикуются только вместе с ответом.

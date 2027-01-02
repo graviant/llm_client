@@ -14,18 +14,32 @@
 </dialog>
 {%- endmacro %}
 <!doctype html>
-<html lang="ru" data-theme="dark">
+{% set readonly = not demo and not writable|default(false) %}
+<html lang="ru" data-theme="dark" data-writable="{{ 'true' if not demo and not readonly else 'false' }}"
+      data-vector="{{ 'true' if vector_supported else 'false' }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0}'>
-  <title>LLM Client · {{ 'Деморежим' if demo else 'Чтение' }}</title>
+  <title>LLM Client · {{ 'Деморежим' if demo else 'Рабочее окно' }}</title>
   <link rel="stylesheet" href="/static/app.css">
   <script defer src="/static/vendor/htmx.min.js"></script>
   <script defer src="/static/app.js"></script>
   {% if demo %}<script defer src="/static/demo.js"></script>
-  {% else %}<script defer src="/static/read.js"></script>{% endif %}
+  {% else %}
+  <script defer src="/static/markdown.js"></script>
+  <script defer src="/static/files.js"></script>
+  <script defer src="/static/read.js"></script>
+  {% if not readonly %}
+  <link rel="stylesheet" href="/static/projects.css">
+  <script defer src="/static/projects.js"></script>
+  {% endif %}
+  <script defer src="/static/controls.js"></script>
+  <script defer src="/static/monitor.js"></script>
+  <script defer src="/static/actions.js"></script>
+  <script defer src="/static/workflows.js"></script>
+  {% endif %}
 </head>
 <body hx-disable>
   {% include 'icons.html' %}
@@ -35,14 +49,14 @@
     <nav aria-label="Разделы">
       {% for key, label in [('chat','Чат'), ('chain','Цепочки'), ('review','Ревью'), ('stats','Статистика'), ('settings','Настройки')] %}
       <button data-view="{{ key }}" {% if key == 'chat' %}aria-current="page"{% endif %}
-              {% if not demo and key not in ('chat','settings') %}disabled title="В режиме чтения доступны диалоги и настройки вида"{% endif %}>
+        {% if readonly and key in ('chain', 'review') %}disabled title="Для запуска нужна отдельная миграция базы данных"{% endif %}>
         {{ icon(key) }}{{ label }}
       </button>
       {% endfor %}
     </nav>
     <div class="utilities">
       {% if demo %}<span class="badge demo">Деморежим</span>
-      {% else %}<span class="badge">Только чтение</span>{% endif %}
+      {% else %}<span class="badge" id="target-kind">Нет профиля</span>{% endif %}
       {{ tool('theme', 'sun', 'Светлая тема') }}
       {{ tool('help', 'help', 'Справка и клавиши') }}
     </div>
@@ -53,24 +67,50 @@
         {{ icon('folder') }}
         <select id="project" aria-label="Проект"></select>
       </div>
+      {% if not demo and not readonly %}<div id="project-tools"></div>{% endif %}
       <div role="tablist" aria-label="Панель проекта">
         {% for key, label in [('dialogs','Диалоги'),('files','Файлы'),('search','Поиск')] %}
         <button role="tab" id="tab-{{ key }}" aria-controls="{{ key }}" aria-selected="{{ 'true' if loop.first else 'false' }}"
-          {% if not loop.first %}tabindex="-1" {% if not demo %}disabled title="Недоступно в режиме чтения"{% endif %}{% endif %}>{{ label }}</button>
+          {% if not loop.first %}tabindex="-1"{% endif %}>{{ label }}</button>
         {% endfor %}
       </div>
       <section id="dialogs" role="tabpanel" aria-labelledby="tab-dialogs">
-        {% if demo %}
         <button class="primary wide" id="new-session">{{ icon('plus') }}Новый диалог</button>
         <label class="find">{{ icon('search') }}<input id="filter" type="search" placeholder="Найти в диалогах" aria-label="Поиск в диалогах"></label>
-        {% endif %}
+        {% if not demo %}<button id="find-messages" class="wide">Поиск по сообщениям</button><div id="message-results"></div>{% endif %}
         <div id="sessions"></div>
       </section>
       <section id="files" role="tabpanel" aria-labelledby="tab-files" hidden>
+        {% if not demo %}
+        <div class="file-tools">
+          <div class="file-actions">
+            <button id="reload-files" title="Перечитать готовый индекс без сканирования папки">Обновить дерево</button>
+            {% if not readonly %}<button id="index-files" title="Проверить изменения на диске и обновить индекс" disabled>Индексировать</button>{% endif %}
+          </div>
+          <label class="find">{{ icon('search') }}<input id="file-filter" type="search" placeholder="Имя файла или папки" aria-label="Фильтр файлов по имени или пути"></label>
+          {% if not readonly %}
+          <div class="file-actions">
+            <button id="select-visible" disabled>Выбрать все</button>
+            <button id="clear-files" disabled>Снять выбор</button>
+          </div>
+          {% endif %}
+          <small id="file-results" role="status"></small>
+        </div>
+        {% endif %}
         <div id="tree"></div>
       </section>
       <section id="search" role="tabpanel" aria-labelledby="tab-search" hidden>
-        <label class="find">{{ icon('search') }}<input type="search" id="query" placeholder="Текст или имя файла" aria-label="Поиск в примерах"></label>
+        <label class="find">{{ icon('search') }}<input type="search" id="query" placeholder="Текст или имя файла" aria-label="Поиск в проекте"></label>
+        {% if not demo %}
+        <button id="use-task" class="wide">Взять текст задачи</button>
+        <label>Режим поиска<select id="search-mode">
+          <option value="lexical">Лексический</option><option value="semantic">Векторный</option><option value="hybrid">Гибридный</option>
+        </select></label>
+        <label class="row">Ранжировать повторно<input type="checkbox" id="rerank" disabled></label>
+        <button id="search-run" class="wide">Найти</button>
+        <button id="search-prepare" class="wide" hidden>Подготовить вектор</button>
+        <p class="muted" id="search-info"></p>
+        {% endif %}
         <div id="matches"></div>
       </section>
     </aside>
@@ -80,10 +120,8 @@
         <button class="tool toggle" aria-controls="left" aria-expanded="true" aria-label="Левая панель" title="Левая панель (Alt + 1)">{{ icon('left') }}</button>
         <h2 id="title">Чат</h2>
         <div id="chat-tools">
-          {% if demo %}
           {{ tool('rename', 'edit', 'Переименовать диалог') }}
-          {{ tool('export', 'download', 'Экспорт диалога в Markdown') }}
-          {% endif %}
+          {% if demo %}{{ tool('export', 'download', 'Экспорт диалога в Markdown') }}{% endif %}
         </div>
         <button class="tool toggle" aria-controls="right" aria-expanded="true" aria-label="Правая панель" title="Правая панель (Alt + 2)">{{ icon('right') }}</button>
       </div>
@@ -91,75 +129,83 @@
         <div id="history" tabindex="0" aria-label="История диалога" role="region">
           <div id="messages"></div>
         </div>
-        {% if demo %}
         <div id="composer">
+          {% if readonly %}<p class="warning" id="migration-note">Только чтение. Для изменений и запуска запросов нужна отдельная миграция базы данных.</p>{% endif %}
+          {% if not demo %}<div id="operation" role="status" hidden></div>{% endif %}
           <div class="composer-box">
             <div id="pinned"></div>
+            {% if not demo %}<small id="selection-count" role="status" hidden></small>{% endif %}
             <textarea rows="2" id="task" autocomplete="off" aria-label="Задача" placeholder="Опишите задачу или задайте вопрос…"></textarea>
             <div class="actions">
               {{ tool('attach', 'attach', 'Выбрать файлы') }}
               <span class="receiver">{{ icon('model') }}<span id="destination"></span></span>
-              <button class="tool" disabled aria-label="Остановить" title="Нет активной операции">{{ icon('stop') }}</button>
+              <button id="stop" hidden disabled title="Остановить текущий запрос"><span class="stop-square" aria-hidden="true"></span><span id="stop-label">Стоп</span></button>
               <button id="preview" class="primary" title="Показать черновик (Ctrl + Enter)">{{ icon('eye') }}Предпросмотр</button>
-              <button disabled title="В деморежиме отправка недоступна" aria-label="Отправить">{{ icon('send') }}<span class="send-label">Отправить</span></button>
+              <button id="send" disabled title="{{ 'В деморежиме отправка недоступна' if demo else 'Отправить' }}" aria-label="Отправить">{{ icon('send') }}<span class="send-label">Отправить</span></button>
             </div>
           </div>
-          <small>Макет · Синтетические данные. Запросы не отправляются.</small>
+          {% if demo %}<small>Макет · Синтетические данные. Запросы не отправляются.</small>
+          {% else %}<small id="chat-note" role="status">Выберите проект и диалог.</small>{% endif %}
         </div>
-        {% else %}
-        <p class="note">Только чтение. Доступны проекты, диалоги и сообщения. Отправка, экспорт, файлы и поиск пока отключены.</p>
-        {% endif %}
       </section>
-      {% if demo %}{% include 'examples.html' %}{% endif %}
+      {% if demo %}{% include 'examples.html' %}{% else %}{% include 'workflows.html' %}{% endif %}
       <section class="page" id="settings" aria-label="Настройки" hidden>
         <h3>Рабочее окно</h3>
         <label class="row">Тема<select id="palette"><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>
         <label class="row">Размер текста<select id="font">{% for n in [15,16,17,18] %}<option value="{{ n }}">{{ n }} px</option>{% endfor %}</select></label>
         <label class="row">Перенос длинных строк кода<input type="checkbox" id="wrap"></label>
         <button id="reset">Вернуть стандартный вид</button>
-        <p class="muted">В браузере сохраняются только настройки вида: тема, размер текста, перенос строк, ширина и видимость панелей.</p>
+        <p class="muted">В браузере сохраняются настройки вида: тема, размер текста, перенос строк, ширина и видимость панелей.{% if not demo and not readonly %} Архив скрывает проекты в этом браузере по их идентификаторам. Файлы и история не удаляются.{% endif %}</p>
         {% if demo %}<p>Все примеры условны. Черновики, названия диалогов и выбор файлов исчезнут при перезагрузке.</p>{% endif %}
       </section>
     </main>
     <div class="split" role="separator" tabindex="0" aria-label="Ширина правой панели" aria-controls="right" aria-orientation="vertical"></div>
     <aside id="right" aria-label="Параметры">
-      <div class="bar">{{ icon('sliders') }}<h2>{{ 'Параметры' if demo else 'О диалоге' }}</h2></div>
+      <div class="bar">{{ icon('sliders') }}<h2>Параметры</h2></div>
       <div class="scroll">
         {% if demo %}{% include 'parameters.html' %}
         {% else %}
-        <dl>
+        {% include 'controls.html' %}
+        <details><summary>{{ icon('chat') }}О диалоге</summary><dl>
           <dt>Проект</dt><dd id="project-name"></dd>
           <dt>Диалог</dt><dd id="session-name"></dd>
           <dt>Обновлён</dt><dd id="session-date"></dd>
           <dt>Загружено сообщений</dt><dd id="count"></dd>
-        </dl>
-        <p class="note">Модели не вызываются. Параметры генерации и отправки недоступны.</p>
+        </dl></details>
         {% endif %}
       </div>
     </aside>
   </div>
   <footer>
     {{ icon('folder') }}<span id="project-status"></span>
-    <span>Нет активной операции</span>
+    <span id="activity">Нет активной операции</span>
     <span id="connection" role="status">{{ 'Демо · без связи с API' if demo else 'Локальный сервер · загрузка' }}</span>
   </footer>
   {% call modal('guide', 'Справка и клавиши') %}
-    <p>{{ 'Макет на синтетических данных. Запуск задач и отправка отключены.' if demo else 'Локальный просмотр без запуска моделей.' }}</p>
+    <p>{{ 'Макет на синтетических данных. Запуск задач и отправка отключены.' if demo else 'Локальный сервер не означает локальную модель. До отправки проверьте получателя и состав в предпросмотре.' }}</p>
+    {% if not demo and not readonly %}
+    <p>Слева добавьте папку проекта и создайте индекс. «Обновить дерево» читает готовый индекс, «Индексировать» проверяет изменения на диске.</p>
+    <p>В «Файлах» плюс добавляет весь файл. Для фрагмента откройте файл или символ, проверьте строки и нажмите «Добавить строки». Для цепочек и ревью выбирайте целые файлы.</p>
+    {% endif %}
     <dl class="keys">
       <dt>Левая / правая панель</dt><dd>Alt + 1 / Alt + 2</dd>
       <dt>Ширина панели на разделителе</dt><dd>← / → · Home / End</dd>
       <dt>Выбор вкладки</dt><dd>← / →</dd>
-      {% if demo %}<dt>Предпросмотр черновика</dt><dd>Ctrl + Enter</dd>{% endif %}
+      <dt>Предпросмотр черновика</dt><dd>Ctrl + Enter</dd>
       <dt>Закрыть окно или панель в узком окне</dt><dd>Esc</dd>
     </dl>
   {% endcall %}
   {% call modal('expanded', 'Текст сообщения') %}<div id="full-message"></div>{% endcall %}
-  {% if demo %}
   {% call modal('source', 'Исходник') %}
     <div class="actions">
       <span>Только чтение</span>
       <label>Строка <input id="line" type="number" min="1" value="1"></label>
       <button id="jump">Перейти</button>
+      {% if not demo and not readonly %}
+      <label>От <input id="range-start" type="number" min="1" max="2147483647" required aria-label="Первая строка"></label>
+      <label>до <input id="range-end" type="number" min="1" max="2147483647" required aria-label="Последняя строка"></label>
+      <button id="add-range" class="primary" disabled>Добавить строки</button>
+      {% endif %}
     </div>
     <div id="source-code"></div>
   {% endcall %}
@@ -167,11 +213,27 @@
     <label>Название<input id="new-name" maxlength="90" autocomplete="off" required></label>
     <button id="save-name" class="primary">Сохранить</button>
   {% endcall %}
-  {% call modal('draft', 'Предпросмотр черновика') %}
+  {% if demo %}{% call modal('draft', 'Предпросмотр черновика') %}
     <p>Деморежим. Это значения полей, а не план ядра. Допуск, состав и стоимость не проверялись.</p>
     <dl id="draft-data"></dl>
     <button class="close">Изменить</button>
     <button disabled>Подтвердить отправку</button>
+  {% endcall %}
+  {% else %}
+  {% if not readonly %}{% include 'projects.html' %}{% endif %}
+  {% call modal('draft', 'Предпросмотр запроса') %}
+    <div id="draft-data"></div>
+    <div class="actions">
+      <button class="close">Изменить</button>
+      <button id="discard">Отказаться от отправки</button>
+      <button id="confirm" class="primary" disabled>Подтвердить отправку</button>
+    </div>
+  {% endcall %}
+  {% call modal('detail', 'Сведения') %}<div id="detail-body"></div>{% endcall %}
+  {% call modal('decision', 'Подтверждение') %}
+    <p id="warning"></p>
+    <button class="close">Назад</button>
+    <button class="primary" id="accept">Продолжить</button>
   {% endcall %}
   {% endif %}
   <div id="notice" role="status"></div>

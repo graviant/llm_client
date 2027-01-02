@@ -1,7 +1,8 @@
 """Статистика по сохранённым запросам без зависимости от ORM."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 from .pricing import format_cost
@@ -19,14 +20,38 @@ class StatsFilter:
     model: str | None = None
     profile: str | None = None
     group_by: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
 
     def __post_init__(self):
+        for instant in (self.since, self.until):
+            if instant is not None and (not isinstance(instant, datetime) or instant.utcoffset() is None):
+                raise ValueError("Для периода требуется дата с часовым поясом")
+        if self.since is not None and self.until is not None and self.since >= self.until:
+            raise ValueError("Начало периода должно предшествовать концу")
         if self.group_by is not None and self.group_by not in GROUPS:
             raise ValueError("Для group_by выберите " + ", ".join(GROUPS))
         for name in ("provider", "model", "profile"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"Фильтр {name} должен быть непустой строкой")
+
+
+@dataclass(frozen=True)
+class OtherUsage:
+    """Отдельные показания по неуспешным запросам с отметкой передачи."""
+
+    requests: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    elapsed_ms: int | None = None
+    cost_usd_nano: int | None = None
+    prompt_known: int = 0
+    completion_known: int = 0
+    total_known: int = 0
+    elapsed_known: int = 0
+    cost_known: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,6 +84,10 @@ class StatsRow:
     tool_known: int = 0
     unattributed_tokens: int | None = None
     unattributed_known: int = 0
+    elapsed_ms: int | None = None
+    elapsed_known: int = 0
+    finish_reasons: dict[str, int] = field(default_factory=dict, hash=False)
+    other_usage: OtherUsage = field(default_factory=OtherUsage)
 
     @property
     def requests(self) -> int:
@@ -122,4 +151,10 @@ def format_report(report: StatsReport) -> str:
             parts.append(_summary(f"{label}: {row.key or 'неизвестен'}", row))
     parts.append("Доли, токены и стоимость приведены для завершённых запросов. "
                  "В скобках после токенов указано, для скольких запросов известен счётчик.")
+    other = report.total.other_usage
+    if other.requests:
+        tokens = "нет данных" if other.total_tokens is None else str(other.total_tokens)
+        parts.append(f"Отдельно, без успешного завершения, с отметкой передачи: {other.requests}. "
+                     f"Известные токены: {tokens} ({other.total_known}/{other.requests}), "
+                     f"стоимость: {format_cost(other.cost_usd_nano)} ({other.cost_known}/{other.requests}).")
     return "\n\n".join(parts)

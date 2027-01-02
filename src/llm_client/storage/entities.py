@@ -46,6 +46,9 @@ class SelectedFile:
     sha256: str | None = None
     # Для внешнего файла нужен явно разрешённый корень.
     root_path: str | None = None
+    # Для фрагмента одного пути недостаточно: привязываем строки к версии.
+    ranges: tuple[tuple[int, int], ...] = ()
+    file_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,7 @@ class SearchDecision:
             "pinned": "включён как закреплённый",
             "excluded": "исключён пользователем",
             "duplicate_manual": "уже покрыт ручным набором",
+            "outside_manual": "выходит за выбранные вручную строки",
             "duplicate_history": "уже покрыт полной парой истории",
             "duplicate_text": "повтор текста другого материала",
             "budget": "не помещается в оставшийся бюджет",
